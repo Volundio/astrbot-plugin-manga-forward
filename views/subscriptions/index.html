@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>漫画订阅管理</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-badge" aria-hidden="true">📖</div>
+        <div>
+          <div class="brand-title-row">
+            <h1 class="brand-title">漫画订阅管理</h1>
+            <span id="pollStatusBadge" class="status-pill status-idle">加载中…</span>
+          </div>
+          <p class="brand-subtitle">内置多源增量轮询 · 整话合并转发 + 章末吐槽卡片主动推送</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btnRefresh" type="button" class="btn btn-secondary">↻ 刷新</button>
+        <button id="btnPollAll" type="button" class="btn btn-secondary">⚡ 立即检查更新</button>
+        <button id="btnOpenAdd" type="button" class="btn btn-primary">＋ 新增订阅</button>
+      </div>
+    </header>
+
+    <nav class="tabbar" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="overview">📊 概览看板</button>
+      <button type="button" class="tab-btn" data-tab="subscriptions">
+        📚 订阅列表 <span id="tabSubCount" class="tab-badge">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="history">📜 推送历史</button>
+      <button type="button" class="tab-btn" data-tab="settings">⚙️ 订阅设置</button>
+    </nav>
+
+    <main class="main-content">
+      <!-- 1. 概览页 -->
+      <section id="panel-overview" class="tab-panel active">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">总订阅数 / 启用中</div>
+            <div class="kpi-value"><span id="kpiTotal">0</span> <small>/ <span id="kpiActive">0</span> 启用</small></div>
+            <div class="kpi-foot">已暂停 <span id="kpiPaused">0</span> 条</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">监控漫画 / 覆盖会话</div>
+            <div class="kpi-value"><span id="kpiMangas">0</span> <small>部漫画</small></div>
+            <div class="kpi-foot">推送至 <span id="kpiSessions">0</span> 个群聊/私聊会话</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">近 24 小时推送统计</div>
+            <div class="kpi-value kpi-ok"><span id="kpi24hOk">0</span> <small>次成功</small></div>
+            <div class="kpi-foot">失败 <span id="kpi24hFail">0</span> 次</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">最近巡检状态</div>
+            <div id="kpiLastPoll" class="kpi-value kpi-time">尚未执行</div>
+            <div class="kpi-foot">当前异常订阅 <span id="kpiErrors">0</span> 条</div>
+          </div>
+        </div>
+
+        <div class="overview-columns">
+          <div class="card">
+            <div class="card-header">
+              <h2>漫画源订阅占比</h2>
+            </div>
+            <div id="sourceDistBox" class="card-body"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>最近推送动态</h2>
+              <button type="button" class="btn-link" data-goto-tab="history">查看全部 →</button>
+            </div>
+            <div id="recentHistoryBox" class="card-body"></div>
+          </div>
+        </div>
+
+        <div class="card cmd-card">
+          <div class="card-header">
+            <h2>QQ 聊天指令速查</h2>
+          </div>
+          <div class="card-body cmd-grid">
+            <div class="cmd-item"><code>/manga_sub 黑暗集会</code><span>在当前群聊或私聊新增订阅（自动记录最新话水位，不刷屏旧话）</span></div>
+            <div class="cmd-item"><code>/manga_subs</code><span>查看当前群聊或私聊已订阅的漫画及最新话进度</span></div>
+            <div class="cmd-item"><code>/manga_sub_test 1</code><span>立即测试推送编号 #1 订阅的最新一话合并转发</span></div>
+            <div class="cmd-item"><code>/manga_sub_state 1 off</code><span>临时暂停或恢复（<code>on</code>）某条订阅</span></div>
+            <div class="cmd-item"><code>/manga_unsub 1</code><span>按订阅编号、漫画名或 <code>all</code> 取消当前会话订阅</span></div>
+            <div class="cmd-item"><code>/manga_sub_check</code><span>手动触发当前会话所有订阅的即时更新检查</span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 订阅列表页 -->
+      <section id="panel-subscriptions" class="tab-panel">
+        <div class="toolbar-card">
+          <div class="filter-row">
+            <input
+              id="subKeyword"
+              type="search"
+              class="input filter-search"
+              placeholder="搜索漫画名称、群名、群号/QQ号或订阅 #ID…"
+            />
+            <select id="subSourceFilter" class="select">
+              <option value="all">全部漫画源</option>
+              <option value="zaimanhua">再漫画</option>
+              <option value="copymanga">拷贝漫画</option>
+              <option value="komiic">Komiic</option>
+            </select>
+            <select id="subStateFilter" class="select">
+              <option value="all">全部状态</option>
+              <option value="enabled">启用中</option>
+              <option value="disabled">已暂停</option>
+              <option value="error">存在异常</option>
+            </select>
+            <button id="btnFilterSubs" type="button" class="btn btn-secondary">筛选</button>
+          </div>
+
+          <div class="batch-row">
+            <label class="checkbox-label">
+              <input id="chkSelectAll" type="checkbox" />
+              <span>全选当前列表（已选 <strong id="selectedCount">0</strong> 项）</span>
+            </label>
+            <div class="batch-actions">
+              <button id="btnBatchEnable" type="button" class="btn btn-sm btn-secondary" disabled>批量启用</button>
+              <button id="btnBatchDisable" type="button" class="btn btn-sm btn-secondary" disabled>批量暂停</button>
+              <button id="btnBatchDelete" type="button" class="btn btn-sm btn-danger" disabled>批量删除</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div id="subsTableContainer" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- 3. 推送历史页 -->
+      <section id="panel-history" class="tab-panel">
+        <div class="toolbar-card">
+          <div class="filter-row">
+            <input
+              id="histKeyword"
+              type="search"
+              class="input filter-search"
+              placeholder="搜索历史推送漫画、话数或目标会话…"
+            />
+            <select id="histStatusFilter" class="select">
+              <option value="all">全部结果</option>
+              <option value="success">推送成功</option>
+              <option value="failed">推送失败</option>
+            </select>
+            <button id="btnFilterHist" type="button" class="btn btn-secondary">筛选</button>
+            <div class="spacer"></div>
+            <button id="btnClearFailedHist" type="button" class="btn btn-sm btn-secondary">清理失败记录</button>
+            <button id="btnClearAllHist" type="button" class="btn btn-sm btn-danger">清空全部历史</button>
+          </div>
+        </div>
+
+        <div class="card table-card">
+          <div id="histTableContainer" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- 4. 订阅设置页 -->
+      <section id="panel-settings" class="tab-panel">
+        <div class="card settings-card">
+          <div class="card-header">
+            <h2>全局漫画订阅与推送设置</h2>
+          </div>
+          <form id="settingsForm" class="card-body form-stack">
+            <div class="form-item form-switch-row">
+              <div>
+                <label class="form-label" for="cfgEnabled">启用后台定时检查更新</label>
+                <p class="form-hint">开启后按设定间隔自动检查所有启用订阅；同一部漫画被多个群订阅时仅请求一次源站目录。</p>
+              </div>
+              <input id="cfgEnabled" type="checkbox" class="switch-input" />
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-item">
+                <label class="form-label" for="cfgInterval">后台检查间隔（分钟）</label>
+                <input id="cfgInterval" type="number" min="5" max="1440" class="input" />
+                <p class="form-hint">建议 15 ~ 60 分钟（最低 5 分钟）。</p>
+              </div>
+
+              <div class="form-item">
+                <label class="form-label" for="cfgCatchup">单次连更最大自动补推话数</label>
+                <input id="cfgCatchup" type="number" min="1" max="20" class="input" />
+                <p class="form-hint">一次更新多话或停机恢复时，按序最多连续推送最新 N 话防刷屏。</p>
+              </div>
+            </div>
+
+            <div class="form-item">
+              <label class="form-label" for="cfgPushMode">检测到新话更新时的默认推送方式</label>
+              <select id="cfgPushMode" class="select">
+                <option value="full_chapter">直接推送最新整话合并转发（含章末吐槽卡片）</option>
+                <option value="text_only">仅发送文字更新提醒（不自动下载发图）</option>
+              </select>
+              <p class="form-hint">每条订阅也可在列表中单独覆盖此默认行为。</p>
+            </div>
+
+            <div class="form-item form-switch-row">
+              <div>
+                <label class="form-label" for="cfgNotice">整话合并转发前附带发送简短更新通知</label>
+                <p class="form-hint">开启后，在合并转发发出前先发一条「🔔 订阅更新：《漫画名》更新了 第X话」提醒。</p>
+              </div>
+              <input id="cfgNotice" type="checkbox" class="switch-input" />
+            </div>
+
+            <div class="form-item form-switch-row">
+              <div>
+                <label class="form-label" for="cfgAdminOnly">群聊订阅管理仅限群管理员 / Bot 管理员操作</label>
+                <p class="form-hint">默认开启：QQ 群内仅群主、群管理员或 Bot 管理员可执行增删/启停/测试指令；关闭后群全员均可操作。</p>
+              </div>
+              <input id="cfgAdminOnly" type="checkbox" class="switch-input" />
+            </div>
+
+            <div class="form-footer">
+              <button id="btnSaveSettings" type="submit" class="btn btn-primary">💾 保存订阅设置</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 新增订阅弹窗 -->
+  <div id="addModal" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>＋ 新增漫画订阅</h3>
+        <button type="button" class="modal-close" data-close-modal="addModal">✕</button>
+      </div>
+      <form id="addSubForm" class="modal-body form-stack">
+        <div class="form-item">
+          <label class="form-label">1. 选择推送目标会话（OneBot v11 群聊 / 私聊）</label>
+          <div class="segmented" id="targetInputMode">
+            <button type="button" class="seg-btn active" data-target-mode="preset">从已连接群聊/会话选择</button>
+            <button type="button" class="seg-btn" data-target-mode="manual">手动填写群号 / QQ 号</button>
+          </div>
+
+          <div id="targetPresetBox" class="sub-box">
+            <select id="addTargetPreset" class="select"></select>
+            <p class="form-hint">自动读取当前在线 OneBot v11 适配器的 QQ 群列表与历史订阅会话；若未列出请切换至「手动填写」。</p>
+          </div>
+
+          <div id="targetManualBox" class="sub-box hidden">
+            <div class="form-grid-3">
+              <div>
+                <label class="form-sublabel" for="addPlatformId">OneBot 平台 ID</label>
+                <select id="addPlatformId" class="select"></select>
+              </div>
+              <div>
+                <label class="form-sublabel" for="addSessionType">会话类型</label>
+                <select id="addSessionType" class="select">
+                  <option value="group">QQ 群聊</option>
+                  <option value="private">QQ 私聊</option>
+                </select>
+              </div>
+              <div>
+                <label class="form-sublabel" for="addTargetId">群号 / QQ 号</label>
+                <input id="addTargetId" type="text" class="input" placeholder="纯数字号码" />
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-8">
+            <input
+              id="addSessionLabel"
+              type="text"
+              class="input"
+              placeholder="可选：自定义会话显示备注（如「漫友交流群」，留空自动生成）"
+            />
+          </div>
+        </div>
+
+        <div class="form-item">
+          <label class="form-label" for="addMangaQuery">2. 搜索并绑定漫画</label>
+          <div class="search-inline-row">
+            <input
+              id="addMangaQuery"
+              type="text"
+              class="input"
+              placeholder="输入漫画名称，如：黑暗集会 / 电锯人 / 药屋少女的呢喃"
+              required
+            />
+            <select id="addSourceSelect" class="select source-narrow">
+              <option value="auto">自动优选源</option>
+              <option value="zaimanhua">再漫画</option>
+              <option value="copymanga">拷贝漫画</option>
+              <option value="komiic">Komiic</option>
+            </select>
+            <button id="btnSearchCandidates" type="button" class="btn btn-secondary">🔍 预检索</button>
+          </div>
+          <p class="form-hint">可直接提交按最高匹配度自动绑定，也可点击「预检索」从候选列表中精确点选。</p>
+          <div id="candidateListBox" class="candidate-list hidden"></div>
+        </div>
+
+        <div class="form-item">
+          <label class="form-label" for="addPushMode">3. 更新推送方式</label>
+          <select id="addPushMode" class="select">
+            <option value="inherit">跟随全局默认设置</option>
+            <option value="full_chapter">直接推送最新整话合并转发（含章末吐槽）</option>
+            <option value="text_only">仅发送文字更新提醒</option>
+          </select>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="addModal">取消</button>
+          <button id="btnSubmitAdd" type="submit" class="btn btn-primary">确认添加订阅</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 编辑订阅弹窗 -->
+  <div id="editModal" class="modal-backdrop hidden" aria-hidden="true">
+    <div class="modal-dialog modal-sm">
+      <div class="modal-header">
+        <h3 id="editModalTitle">编辑订阅</h3>
+        <button type="button" class="modal-close" data-close-modal="editModal">✕</button>
+      </div>
+      <form id="editSubForm" class="modal-body form-stack">
+        <input id="editSubId" type="hidden" />
+
+        <div class="form-item">
+          <label class="form-label" for="editSessionLabel">目标会话显示备注</label>
+          <input id="editSessionLabel" type="text" class="input" required />
+        </div>
+
+        <div class="form-item">
+          <label class="form-label" for="editPushMode">更新推送方式</label>
+          <select id="editPushMode" class="select">
+            <option value="inherit">跟随全局默认设置</option>
+            <option value="full_chapter">直接推送最新整话合并转发（含章末吐槽）</option>
+            <option value="text_only">仅发送文字更新提醒</option>
+          </select>
+        </div>
+
+        <div class="form-item form-switch-row">
+          <div>
+            <label class="form-label" for="editEnabled">启用该订阅</label>
+            <p class="form-hint">关闭后将暂停该会话对此漫画的定时更新检查。</p>
+          </div>
+          <input id="editEnabled" type="checkbox" class="switch-input" />
+        </div>
+
+        <div class="form-item form-switch-row">
+          <div>
+            <label class="form-label" for="editResetLatest">重置水位至源站当前最新话</label>
+            <p class="form-hint">开启后立即拉取最新目录并将最新一话设为已读基准，同时清空历史报错。</p>
+          </div>
+          <input id="editResetLatest" type="checkbox" class="switch-input" />
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="editModal">取消</button>
+          <button id="btnSubmitEdit" type="submit" class="btn btn-primary">保存修改</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 全局轻提示容器 -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

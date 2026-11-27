@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from .models import CommandUsageError, ParsedMangaCommand, SourceId
 
@@ -199,4 +200,118 @@ def parse_manga_command(raw_args: str) -> ParsedMangaCommand:
         chapter_spec=chapter_part,
         forced_source=forced_source,
         explicit_manga_id=explicit_id,
+    )
+
+
+SUB_USAGE_TEXT = (
+    "🔔 漫画订阅指令用法：\n"
+    "  manga_sub <漫画名> [-s 再漫画|拷贝|komiic]   新增订阅\n"
+    "  manga_unsub <订阅ID | 漫画名 | all>          取消订阅\n"
+    "  manga_subs                                   查看当前会话订阅列表\n"
+    "  manga_sub_state <订阅ID> <on|off>            暂停或恢复订阅\n"
+    "  manga_sub_test <订阅ID>                      测试推送最新一话\n"
+    "  manga_sub_check                              立即检查更新\n"
+    "（亦可在 AstrBot 管理面板 → 插件 → 漫画点播 →「漫画订阅管理」可视化管理）"
+)
+
+_MODE_OPT_RE = re.compile(
+    r"(?:^|\s)(?:-m|--mode)(?:=|\s+)(\S+)",
+    re.IGNORECASE,
+)
+_ID_OPT_RE = re.compile(
+    r"(?:^|\s)--id(?:=|\s+)(\S+)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(slots=True)
+class ParsedSubAddCommand:
+    """解析后的 `manga_sub` 新增订阅指令参数。"""
+
+    manga_query: str
+    forced_source: SourceId | None = None
+    explicit_manga_id: str | None = None
+    push_mode_override: str = "inherit"
+
+
+def extract_args_after_named_command(message_str: str, command_names: tuple[str, ...]) -> str:
+    """从消息文本中剥离唤醒词与指定指令名（含中文别名），返回剩余参数串。"""
+    raw = (message_str or "").strip()
+    if not raw:
+        return ""
+    tokens = raw.split(maxsplit=1)
+    head = tokens[0].lstrip("/!！.。~～").strip()
+    lowered_names = {name.lower() for name in command_names}
+    if head.lower() in lowered_names:
+        return tokens[1].strip() if len(tokens) > 1 else ""
+    for name in sorted(command_names, key=len, reverse=True):
+        m = re.match(rf"^[\s/!！.。~～]*{re.escape(name)}(?:\s+|$)", raw, re.IGNORECASE)
+        if m:
+            return raw[m.end() :].strip()
+    return raw
+
+
+def parse_sub_add_command(raw_args: str) -> ParsedSubAddCommand:
+    """解析 `manga_sub <漫画名> [-s 源] [--id ID] [--mode full|text]`。"""
+    text = (raw_args or "").strip()
+    if not text:
+        raise CommandUsageError(SUB_USAGE_TEXT)
+
+    forced_source: SourceId | None = None
+    explicit_id: str | None = None
+    push_mode_override = "inherit"
+
+    def _consume_source(match: re.Match[str]) -> str:
+        nonlocal forced_source
+        raw_src = match.group(1).strip()
+        resolved = SourceId.from_alias(raw_src)
+        if resolved is None:
+            raise CommandUsageError(
+                f"未知的漫画源「{raw_src}」，可选值：再漫画 (zmh)、拷贝漫画 (copy)、komiic。"
+            )
+        forced_source = resolved
+        return " "
+
+    def _consume_mode(match: re.Match[str]) -> str:
+        nonlocal push_mode_override
+        raw_mode = match.group(1).strip().lower()
+        if raw_mode in ("full", "full_chapter", "chapter", "整话", "合并转发"):
+            push_mode_override = "full_chapter"
+        elif raw_mode in ("text", "text_only", "notice", "文字", "仅提醒"):
+            push_mode_override = "text_only"
+        elif raw_mode in ("inherit", "default", "默认"):
+            push_mode_override = "inherit"
+        else:
+            raise CommandUsageError(
+                f"未知的推送模式「{raw_mode}」，可选值：full（整话合并转发）、text（仅文字提醒）。"
+            )
+        return " "
+
+    def _consume_id(match: re.Match[str]) -> str:
+        nonlocal explicit_id
+        explicit_id = match.group(1).strip()
+        return " "
+
+    text = _SOURCE_OPT_RE.sub(_consume_source, text)
+    text = _MODE_OPT_RE.sub(_consume_mode, text)
+    text = _ID_OPT_RE.sub(_consume_id, text)
+    query = _strip_outer_quotes(text.strip())
+    if not query and not explicit_id:
+        raise CommandUsageError(SUB_USAGE_TEXT)
+
+    id_match = _EXPLICIT_ID_RE.match(query)
+    if id_match:
+        prefix_src = SourceId.from_alias(id_match.group(1))
+        if prefix_src is not None:
+            forced_source = prefix_src
+            explicit_id = id_match.group(2)
+
+    if explicit_id and forced_source is None:
+        raise CommandUsageError("使用 `--id` 指定漫画 ID 时，请同时通过 `-s 漫画源` 指定所属源。")
+
+    return ParsedSubAddCommand(
+        manga_query=query or explicit_id or "",
+        forced_source=forced_source,
+        explicit_manga_id=explicit_id,
+        push_mode_override=push_mode_override,
     )

@@ -1,0 +1,18 @@
+{
+  "metadata": {
+    "display_name": "漫画点播",
+    "short_desc": "跨源解析再漫画、拷贝漫画、Komiic 整话合并转发与章末吐槽，支持漫画更新订阅推送与 Web 可视化管理"
+  },
+  "pages": {
+    "subscriptions": {
+      "title": "漫画订阅管理",
+      "description": "可视化管理漫画更新订阅、推送目标会话、手动检查更新与推送历史"
+    }
+  },
+  "views": {
+    "subscriptions": {
+      "title": "漫画订阅管理",
+      "description": "可视化管理漫画更新订阅、推送目标会话、手动检查更新与推送历史"
+    }
+  }
+}

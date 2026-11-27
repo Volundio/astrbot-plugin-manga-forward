@@ -786,3 +786,119 @@ def select_matching_chapters_batch(
                 )
 
     return collected
+
+
+def pick_latest_subscription_chapter(chapters: list[ChapterInfo]) -> ChapterInfo | None:
+    """提取用于订阅基准水位的当前最新正篇章节（严格过滤单行本卷与生日/特典杂项）。"""
+    if not chapters:
+        return None
+    non_trial = [c for c in chapters if not _effective_meta(c)[2]]
+    if not non_trial:
+        return None
+    return _pick_latest_chapter(non_trial)
+
+
+def extract_chapter_watermark(
+    chapter: ChapterInfo | None,
+) -> tuple[str, str, float | None, int | None, int]:
+    """从章节对象提取持久化水位五元组：`(chapter_id, title, number, part_number, sub_order)`。"""
+    if chapter is None:
+        return ("", "", None, None, 0)
+    c_part, c_sub, _ = _effective_meta(chapter)
+    return (
+        chapter.chapter_id,
+        chapter.title,
+        chapter.number,
+        c_part,
+        c_sub,
+    )
+
+
+def find_new_chapters_since(
+    chapters: list[ChapterInfo],
+    *,
+    last_chapter_id: str = "",
+    last_chapter_number: float | None = None,
+    last_part_number: int | None = None,
+    last_sub_order: int = 0,
+    seen_chapter_ids: set[str] | list[str] | tuple[str, ...] = (),
+    max_catchup: int = 3,
+) -> list[ChapterInfo]:
+    """检测相较于订阅基准水位的严格新增章节（按阅读升序返回，最多截取最新 `max_catchup` 话）。"""
+    if not chapters:
+        return []
+
+    limit = max(1, int(max_catchup))
+    non_trial = [c for c in chapters if not _effective_meta(c)[2]]
+    if not non_trial:
+        return []
+
+    regular = [c for c in non_trial if c.kind == ChapterKind.CHAPTER]
+    has_any_regular_in_all = any(c.kind == ChapterKind.CHAPTER for c in chapters)
+    if regular:
+        pool = regular
+    elif has_any_regular_in_all:
+        # 该漫画存在正篇连载，但当前非试看池为空（如仅有试看话），不误推卷或特典
+        return []
+    else:
+        pool = non_trial
+
+    seen: set[str] = {cid for cid in seen_chapter_ids if cid}
+    if last_chapter_id:
+        seen.add(last_chapter_id)
+
+    canonical = _dedupe_numbered_pool(pool)
+    if canonical:
+        new_items: list[ChapterInfo] = []
+        if last_chapter_number is not None:
+            base_part = last_part_number or 1
+            base_num = round(last_chapter_number, 4)
+            for c in canonical:
+                if c.chapter_id in seen or c.number is None:
+                    continue
+                c_part, c_sub, _ = _effective_meta(c)
+                eff_part = c_part or 1
+                eff_num = round(c.number, 4)
+                if eff_part < base_part:
+                    continue
+                if eff_part == base_part:
+                    if eff_num < base_num:
+                        continue
+                    if math.isclose(eff_num, base_num, abs_tol=1e-4):
+                        # 若完整话 (sub_order == 0) 已推送过，忽略后续同话子篇；
+                        # 若此前仅推送过前篇 (sub_order > 0)，允许后续中/后篇 (c_sub > last_sub_order) 触发更新
+                        if last_sub_order == 0 or c_sub <= last_sub_order:
+                            continue
+                new_items.append(c)
+        elif seen:
+            last_seen_idx = -1
+            for idx, c in enumerate(canonical):
+                if c.chapter_id in seen:
+                    last_seen_idx = idx
+            if last_seen_idx >= 0:
+                new_items = [c for c in canonical[last_seen_idx + 1 :] if c.chapter_id not in seen]
+            else:
+                new_items = [c for c in canonical if c.chapter_id not in seen]
+        else:
+            new_items = list(canonical)
+
+        return new_items[-limit:]
+
+    ordered_fallback = sorted(
+        pool,
+        key=lambda c: (c.updated_at if c.updated_at > 0 else 0, c.order_index),
+    )
+    if seen:
+        last_seen_idx = -1
+        for idx, c in enumerate(ordered_fallback):
+            if c.chapter_id in seen:
+                last_seen_idx = idx
+        if last_seen_idx >= 0:
+            candidates = [
+                c for c in ordered_fallback[last_seen_idx + 1 :] if c.chapter_id not in seen
+            ]
+        else:
+            candidates = []
+    else:
+        candidates = list(ordered_fallback)
+    return candidates[-limit:]

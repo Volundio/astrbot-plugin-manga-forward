@@ -82,6 +82,16 @@ class DeliveryConfig:
 
 
 @dataclass(slots=True)
+class SubscriptionConfig:
+    enabled: bool = True
+    check_interval_min: int = 30
+    push_mode: str = "full_chapter"
+    send_update_notice: bool = True
+    group_admin_only: bool = True
+    max_catchup_chapters: int = 3
+
+
+@dataclass(slots=True)
 class NetworkConfig:
     proxy: str = ""
     request_timeout_sec: int = 20
@@ -104,6 +114,7 @@ class PluginConfig:
     komiic: KomiicConfig = field(default_factory=KomiicConfig)
     comments: CommentsConfig = field(default_factory=CommentsConfig)
     delivery: DeliveryConfig = field(default_factory=DeliveryConfig)
+    subscription: SubscriptionConfig = field(default_factory=SubscriptionConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
     def enabled_sources_in_order(self, forced_source: SourceId | None = None) -> list[SourceId]:
@@ -222,6 +233,19 @@ class PluginConfig:
             recall_wait_tip=bool(dlv_raw.get("recall_wait_tip", True)),
         )
 
+        sub_raw = _as_dict(cfg.get("subscription"))
+        push_mode_val = str(sub_raw.get("push_mode") or "full_chapter").strip().lower()
+        if push_mode_val not in ("full_chapter", "text_only"):
+            push_mode_val = "full_chapter"
+        sub_cfg = SubscriptionConfig(
+            enabled=bool(sub_raw.get("enabled", True)),
+            check_interval_min=_clamp_int(sub_raw.get("check_interval_min"), 30, 5, 1440),
+            push_mode=push_mode_val,
+            send_update_notice=bool(sub_raw.get("send_update_notice", True)),
+            group_admin_only=bool(sub_raw.get("group_admin_only", True)),
+            max_catchup_chapters=_clamp_int(sub_raw.get("max_catchup_chapters"), 3, 1, 20),
+        )
+
         net_raw = _as_dict(cfg.get("network"))
         net_cfg = NetworkConfig(
             proxy=str(net_raw.get("proxy") or "").strip(),
@@ -242,6 +266,7 @@ class PluginConfig:
             komiic=km_cfg,
             comments=cmt_cfg,
             delivery=dlv_cfg,
+            subscription=sub_cfg,
             network=net_cfg,
         )
 

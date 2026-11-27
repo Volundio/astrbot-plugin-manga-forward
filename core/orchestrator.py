@@ -12,6 +12,7 @@ from astrbot.api import logger
 from .auth_manager import AuthManager
 from .chapter_matcher import (
     parse_chapter_target,
+    pick_latest_subscription_chapter,
     select_matching_chapter,
     select_matching_chapters_batch,
 )
@@ -563,3 +564,176 @@ class MangaForwardOrchestrator:
 
         assert last_err is not None
         raise last_err
+
+    async def search_subscription_candidates(
+        self,
+        query: str,
+        *,
+        forced_source: SourceId | None = None,
+        max_per_source: int = 5,
+    ) -> list[MangaCandidate]:
+        """跨已启用漫画源检索候选漫画列表（供 WebUI 新增订阅弹窗预览选择）。"""
+        cfg = self.current_config()
+        self._sync_runtime_limits(cfg)
+        clean_q = (query or "").strip()
+        if not clean_q:
+            return []
+
+        results: list[MangaCandidate] = []
+        for src_id in cfg.enabled_sources_in_order(forced_source):
+            source = self._sources[src_id]
+            try:
+                raw_cands = await source.search_manga(clean_q)
+                accepted = [c for c in raw_cands if c.match_score >= 0.35][:max_per_source]
+                results.extend(accepted)
+            except Exception as exc:
+                secrets = self._collect_secrets(cfg)
+                logger.debug(
+                    f"[{src_id.display_name}] 订阅候选检索跳过：{redact_secrets(str(exc), secrets)}"
+                )
+        return results
+
+    async def resolve_manga_for_subscription(
+        self,
+        query: str,
+        *,
+        forced_source: SourceId | None = None,
+        explicit_manga_id: str | None = None,
+    ) -> tuple[SourceId, MangaCandidate, list[ChapterInfo], ChapterInfo | None]:
+        """按源优先级解析目标订阅漫画并拉取当前章节列表与基准最新话水位。"""
+        cfg = self.current_config()
+        self._sync_runtime_limits(cfg)
+        secrets = self._collect_secrets(cfg)
+        sources_order = cfg.enabled_sources_in_order(forced_source)
+        if not sources_order:
+            raise AllSourcesFailedError([])
+
+        attempts: list[tuple[SourceId, str]] = []
+        for src_id in sources_order:
+            source = self._sources[src_id]
+            try:
+                if explicit_manga_id and forced_source == src_id:
+                    candidates = [await source.get_manga_by_id(explicit_manga_id)]
+                else:
+                    raw_cands = await source.search_manga(query)
+                    candidates = [c for c in raw_cands if c.match_score >= MIN_ACCEPT_MATCH_SCORE]
+                    if not candidates:
+                        top_hint = f"（最接近词条：《{raw_cands[0].title}》）" if raw_cands else ""
+                        raise MangaNotFoundError(f"未找到匹配的漫画「{query}」{top_hint}")
+
+                last_err: Exception | None = None
+                for cand in candidates[:2]:
+                    try:
+                        chapters = await source.fetch_chapters(cand)
+                        if not chapters:
+                            raise ChapterNotFoundError(f"《{cand.title}》暂无可用章节列表")
+                        latest = pick_latest_subscription_chapter(chapters)
+                        return src_id, cand, chapters, latest
+                    except Exception as c_exc:
+                        last_err = c_exc
+                assert last_err is not None
+                raise last_err
+            except MangaForwardError as exc:
+                safe_reason = redact_secrets(str(exc), secrets)
+                logger.warning(
+                    f"[{src_id.display_name}] 订阅绑定《{query}》失败，尝试下一优先级源：{safe_reason}"
+                )
+                attempts.append((src_id, safe_reason))
+            except Exception as exc:
+                safe_reason = redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
+                logger.warning(f"[{src_id.display_name}] 订阅绑定异常：{safe_reason}")
+                attempts.append((src_id, safe_reason))
+
+        raise AllSourcesFailedError(attempts)
+
+    async def fetch_subscription_chapters(
+        self,
+        source_id: SourceId,
+        manga: MangaCandidate,
+    ) -> tuple[MangaCandidate, list[ChapterInfo]]:
+        """轻量拉取已订阅漫画的最新章节目录（无需下载图片）。"""
+        cfg = self.current_config()
+        self._sync_runtime_limits(cfg)
+        source = self._sources[source_id]
+        chapters = await source.fetch_chapters(manga)
+        if not chapters:
+            refreshed = await source.get_manga_by_id(manga.manga_id)
+            chapters = await source.fetch_chapters(refreshed)
+            return refreshed, chapters
+        return manga, chapters
+
+    async def download_chapter_for_push(
+        self,
+        *,
+        source_id: SourceId,
+        manga: MangaCandidate,
+        chapter: ChapterInfo,
+        temp_scope: TempScope,
+        subdir_tag: str,
+        umo: str | None = None,
+        allow_cross_source_fallback: bool = True,
+    ) -> ResolvedChapterBundle:
+        """为订阅主动推送流式下载单话并渲染章末吐槽卡片（支持主源异常时跨源兜底）。"""
+        cfg = self.current_config()
+        self._sync_runtime_limits(cfg)
+        secrets = self._collect_secrets(cfg)
+        primary_source = self._sources[source_id]
+
+        async with self._task_limiter:
+            try:
+                return await self._download_and_render_chapter(
+                    source=primary_source,
+                    cand=manga,
+                    matched_chapter=chapter,
+                    cfg=cfg,
+                    temp_scope=temp_scope,
+                    subdir_tag=subdir_tag,
+                    umo=umo,
+                )
+            except Exception as prim_exc:
+                await temp_scope.clear_subdir(subdir_tag)
+                await temp_scope.clear_subdir(f"{subdir_tag}_comments")
+                if not allow_cross_source_fallback:
+                    raise
+
+                safe_p = redact_secrets(str(prim_exc), secrets)
+                logger.warning(
+                    f"[{source_id.display_name}] 订阅推送下载《{manga.title}》({chapter.title}) 失败，"
+                    f"尝试跨源补偿：{safe_p}"
+                )
+                if chapter.number is not None and chapter.sub_order == 0:
+                    unit = "卷" if chapter.kind == ChapterKind.VOLUME else "话"
+                    num_str = format_chapter_num(chapter.number)
+                    sub_spec = (
+                        f"第{chapter.part_number}部 第{num_str}{unit}"
+                        if chapter.part_number
+                        else f"第{num_str}{unit}"
+                    )
+                else:
+                    sub_spec = chapter.title
+                sub_target = parse_chapter_target(sub_spec)
+
+                for fb_sid in cfg.enabled_sources_in_order():
+                    if fb_sid == source_id:
+                        continue
+                    fb_src = self._sources[fb_sid]
+                    fb_tag = f"{subdir_tag}_{fb_sid.value}"
+                    try:
+                        fb_cmd = ParsedMangaCommand(
+                            manga_query=manga.title,
+                            chapter_spec=sub_spec,
+                        )
+                        return await self._try_single_source(
+                            source=fb_src,
+                            cmd=fb_cmd,
+                            target=sub_target,
+                            cfg=cfg,
+                            temp_scope=temp_scope,
+                            umo=umo,
+                            subdir_tag=fb_tag,
+                        )
+                    except Exception:
+                        await temp_scope.clear_subdir(fb_tag)
+                        await temp_scope.clear_subdir(f"{fb_tag}_comments")
+
+                raise prim_exc

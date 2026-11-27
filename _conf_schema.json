@@ -271,6 +271,56 @@
       }
     }
   },
+  "subscription": {
+    "type": "object",
+    "description": "漫画订阅与自动更新推送设置",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用漫画更新定时巡检与自动推送",
+        "hint": "开启后，插件将按设定间隔自动检查已订阅漫画的最新章节并推送到对应群聊或私聊，亦可在插件面板「漫画订阅管理」页面可视化管理。",
+        "default": true
+      },
+      "check_interval_min": {
+        "type": "int",
+        "description": "后台检查漫画更新间隔（分钟）",
+        "hint": "每隔多少分钟巡检一次已启用的漫画订阅（多群订阅同一漫画自动合并检查，默认 30 分钟，最低 5 分钟）。",
+        "default": 30
+      },
+      "push_mode": {
+        "type": "string",
+        "description": "检测到新话更新时的默认推送方式",
+        "hint": "默认直接将最新整话以合并转发（含章末吐槽）推送到订阅群聊/私聊；也可切换为仅发送文字更新提醒。",
+        "default": "full_chapter",
+        "options": [
+          "full_chapter",
+          "text_only"
+        ],
+        "labels": [
+          "直接推送最新整话合并转发（含章末吐槽）",
+          "仅发送文字更新提醒"
+        ]
+      },
+      "send_update_notice": {
+        "type": "bool",
+        "description": "推送整话前发送简短更新通知",
+        "hint": "开启后，在发送整话合并转发前先发一条简短更新提醒（如「🔔 订阅更新：《黑暗集会》更新了 第86话」）。",
+        "default": true
+      },
+      "group_admin_only": {
+        "type": "bool",
+        "description": "群聊订阅管理仅限群管理员 / Bot 管理员",
+        "hint": "默认开启：QQ 群内新增/取消/启停/测试订阅仅允许群主、群管理员或 Bot 管理员操作；关闭后群全体成员均可操作（私聊始终不限）。",
+        "default": true
+      },
+      "max_catchup_chapters": {
+        "type": "int",
+        "description": "单次连更最多自动补推话数",
+        "hint": "当漫画一次连更多话或停机恢复时，按阅读顺序最多连续推送最新的 N 话并对齐最新水位，防止刷屏。",
+        "default": 3
+      }
+    }
+  },
   "network": {
     "type": "object",
     "description": "网络、并发与缓存防溢出设置",
