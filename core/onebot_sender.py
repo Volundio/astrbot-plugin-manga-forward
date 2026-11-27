@@ -21,7 +21,13 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 
 from .config import DeliveryConfig
-from .models import ChapterComment, DownloadedPage, ResolvedChapterBundle
+from .models import (
+    ChapterComment,
+    DownloadedPage,
+    MangaCandidate,
+    ResolvedChapterBundle,
+    SourceId,
+)
 
 SUPPORTED_PLATFORM = "aiocqhttp"
 
@@ -865,3 +871,65 @@ async def discover_onebot_targets(
         "platforms": platforms_out,
         "sessions": sorted_targets,
     }
+
+
+async def send_expanded_search_forward(
+    event: AstrMessageEvent,
+    query: str,
+    per_source_results: list[tuple[SourceId, list[MangaCandidate]]],
+    *,
+    is_subscription: bool,
+    chapter_spec: str = "",
+    timeout_sec: int = 60,
+) -> list[MangaCandidate]:
+    """将各站点最多 10 条的扩展搜索结果按站点分成独立 `Node` 消息（3 站点即 3 条消息）合并转发发送。
+
+    返回展平后的连续编号候选列表 `1..M`，供用户直接回复全局序号选择。
+    """
+    bot_uin = resolve_bot_uin(event)
+    flat_options: list[MangaCandidate] = []
+    source_blocks: list[tuple[SourceId, list[str]]] = []
+
+    for src_id, cands in per_source_results:
+        if not cands:
+            source_blocks.append(
+                (src_id, [f"📌 【{src_id.display_name}】未检索到与「{query}」相关的条目。"])
+            )
+            continue
+
+        lines = [f"📌 【{src_id.display_name}】搜索「{query}」结果（共 {len(cands)} 条）："]
+        for cand in cands:
+            flat_options.append(cand)
+            idx = len(flat_options)
+            author_str = f" — {' / '.join(cand.authors[:2])}" if cand.authors else ""
+            lines.append(f"{idx}. 《{cand.title}》{author_str}")
+        source_blocks.append((src_id, lines))
+
+    total = len(flat_options)
+    if total > 0 and source_blocks:
+        last_lines = source_blocks[-1][1]
+        last_lines.append("")
+        if is_subscription:
+            last_lines.append(
+                f"💡 请在 {timeout_sec} 秒内直接回复对应序号（1-{total}）确认订阅具体条目，回复 0 或「取消」退出。"
+            )
+        elif chapter_spec:
+            last_lines.append(
+                f"💡 请在 {timeout_sec} 秒内直接回复对应序号（1-{total}）点播 {chapter_spec}（或回复「序号 话数」改选话数），回复 0 取消。"
+            )
+        else:
+            last_lines.append(
+                f"💡 请在 {timeout_sec} 秒内回复「序号 话数」（如：1 第1话 / 1 1-5话），或仅回复序号（1-{total}）获取最新话；回复 0 取消。"
+            )
+
+    nodes = [
+        Comp.Node(
+            uin=bot_uin,
+            name=f"{src_id.display_name} · 搜索结果",
+            content=[Comp.Plain("\n".join(lines))],
+        )
+        for src_id, lines in source_blocks
+    ]
+    if nodes:
+        await event.send(MessageChain(chain=[Comp.Nodes(nodes)]))
+    return flat_options

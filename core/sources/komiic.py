@@ -158,13 +158,21 @@ class KomiicSource(BaseMangaSource):
             raise RuntimeError(f"Komiic GraphQL 错误: {msg or errors}")
         return payload.get("data") or {}
 
-    async def search_manga(self, keyword: str) -> list[MangaCandidate]:
+    async def search_manga(
+        self,
+        keyword: str,
+        *,
+        limit: int = 12,
+        min_score: float = 0.35,
+    ) -> list[MangaCandidate]:
         queries = [keyword.strip()]
         trad_kw = to_traditional(keyword).strip()
         if trad_kw and trad_kw not in queries:
             queries.append(trad_kw)
 
         merged: dict[str, MangaCandidate] = {}
+        order_by_id: dict[str, int] = {}
+        seq = 0
         for q in queries:
             data = await self._graphql(
                 "searchComicsAndAuthors",
@@ -187,8 +195,12 @@ class KomiicSource(BaseMangaSource):
                     for a in raw_authors
                     if isinstance(a, dict) and a.get("name")
                 ]
-                score = score_title_match(keyword, title)
-                if score < 0.35:
+                score = score_title_match(
+                    keyword,
+                    title,
+                    authors if min_score < 0.35 else None,
+                )
+                if score < min_score:
                     continue
                 cand = MangaCandidate(
                     source=SourceId.KOMIIC,
@@ -199,16 +211,24 @@ class KomiicSource(BaseMangaSource):
                     match_score=score,
                     url=f"{self.base_url}/comic/{cid}",
                 )
+                if cid not in order_by_id:
+                    order_by_id[cid] = seq
+                    seq += 1
                 prev = merged.get(cid)
                 if prev is None or cand.match_score > prev.match_score:
                     merged[cid] = cand
-            if any(c.match_score >= 0.90 for c in merged.values()):
+            if any(c.match_score >= 0.90 for c in merged.values()) and (
+                min_score >= 0.35 or len(merged) >= limit
+            ):
                 break
 
-        results = sorted(merged.values(), key=lambda c: c.match_score, reverse=True)
+        results = sorted(
+            merged.values(),
+            key=lambda c: (-round(c.match_score, 4), order_by_id.get(c.manga_id, 999)),
+        )
         if not results:
             raise MangaNotFoundError(f"未检索到与「{keyword}」匹配的漫画")
-        return results[:12]
+        return results[: max(1, limit)]
 
     async def get_manga_by_id(self, manga_id: str) -> MangaCandidate:
         data = await self._graphql("comicById", _COMIC_BY_ID_GQL, {"comicId": str(manga_id)})

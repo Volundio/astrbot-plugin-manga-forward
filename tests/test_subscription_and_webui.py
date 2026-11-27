@@ -795,3 +795,139 @@ async def test_top_5_search_options_distinct_works_and_source_fill(tmp_path: Pat
         ]
     finally:
         await orch.close()
+
+
+@pytest.mark.asyncio
+async def test_show_more_merged_forward_3_sites_10_each_and_no_test_push_spam(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证「显示更多」将三站点各最多 10 条结果拆分为 3 条消息合并转发，以及测试推送无冗余文本废话。"""
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "_resolve_plugin_data_dir", lambda: tmp_path)
+    ctx = _FakeContext()
+    plugin = MangaForwardPlugin(
+        context=ctx,  # type: ignore[arg-type]
+        config={
+            "comments": {"enable_comments": False},
+            "delivery": {"send_wait_tip": False},
+        },  # type: ignore[arg-type]
+    )
+
+    class _ExpandedStubSource(_DynamicSubSource):
+        def __init__(self, source_id: SourceId, prefix: str) -> None:
+            super().__init__(source_id)
+            self._prefix = prefix
+
+        async def search_manga(
+            self,
+            keyword: str,
+            *,
+            limit: int = 12,
+            min_score: float = 0.35,
+        ) -> list[MangaCandidate]:
+            if min_score >= 0.35:
+                # 首次搜索每站仅命中 1 条高分同名作，初始菜单共 3 条 + 第 4 项「显示更多」
+                return [
+                    MangaCandidate(
+                        source=self.source_id,
+                        manga_id=f"{self._prefix}_1",
+                        title="FX战士久留美",
+                        authors=["炭酸だいすき"],
+                        match_score=0.95,
+                    )
+                ]
+            # 「显示更多」模式下返回 12 条，验证截断为每站点 10 条
+            return [
+                MangaCandidate(
+                    source=self.source_id,
+                    manga_id=f"{self._prefix}_{i}",
+                    title=f"{self._prefix.upper()}候选作品{i}",
+                    authors=["作者X"],
+                    match_score=max(0.1, 0.9 - i * 0.05),
+                )
+                for i in range(1, 13)[:limit]
+            ]
+
+    stub_http = _StubImageAndT2IHttp()
+    plugin._orchestrator._sources = {  # type: ignore[assignment]
+        SourceId.ZAIMANHUA: _ExpandedStubSource(SourceId.ZAIMANHUA, "zmh"),
+        SourceId.COPYMANGA: _ExpandedStubSource(SourceId.COPYMANGA, "copy"),
+        SourceId.KOMIIC: _ExpandedStubSource(SourceId.KOMIIC, "km"),
+    }
+    plugin._orchestrator._downloader = ChapterImageDownloader(stub_http)  # type: ignore[arg-type]
+
+    await plugin.initialize()
+    try:
+        ev = _FakeOneBotEvent(
+            "aiocqhttp",
+            "/manga_sub fx战士",
+            umo="qq_napcat:GroupMessage:777888",
+            group_id="777888",
+            sender_role="admin",
+        )
+        gen = plugin.cmd_manga_sub(ev)  # type: ignore[arg-type]
+        first_menu = await anext(gen)
+        # 初始 3 条候选 + 第 4 项「显示更多」
+        assert "4. 显示更多（各站点分别列出最多 10 条）" in first_menu
+
+        async def _finish_gen() -> list[str]:
+            return [r async for r in gen]
+
+        rest_task = asyncio.create_task(_finish_gen())
+        await asyncio.sleep(0.01)
+
+        # 第一步：回复 4 触发「显示更多」
+        more_reply = _FakeOneBotEvent(
+            "aiocqhttp",
+            "4",
+            umo="qq_napcat:GroupMessage:777888",
+            group_id="777888",
+            sender_role="admin",
+        )
+        await SessionWaiter.trigger(build_picker_session_key(ev), more_reply)  # type: ignore[arg-type]
+
+        # 校验发出了 1 条合并转发，内含严格 3 条 Node 消息（再漫画 1-10、拷贝漫画 11-20、Komiic 21-30）
+        assert len(more_reply.sent_chains) == 1
+        fwd_nodes = more_reply.sent_chains[0].chain[0]
+        assert isinstance(fwd_nodes, Comp.Nodes)
+        assert len(fwd_nodes.nodes) == 3
+        assert (
+            "再漫画" in fwd_nodes.nodes[0].name
+            and "10. 《ZMH候选作品10》" in fwd_nodes.nodes[0].content[0].text
+        )
+        assert (
+            "拷贝漫画" in fwd_nodes.nodes[1].name
+            and "20. 《COPY候选作品10》" in fwd_nodes.nodes[1].content[0].text
+        )
+        assert (
+            "Komiic" in fwd_nodes.nodes[2].name
+            and "30. 《KM候选作品10》" in fwd_nodes.nodes[2].content[0].text
+        )
+
+        # 第二步：回复 25 选中第 3 个站点（Komiic）的第 5 个条目
+        pick_25 = _FakeOneBotEvent(
+            "aiocqhttp",
+            "25",
+            umo="qq_napcat:GroupMessage:777888",
+            group_id="777888",
+            sender_role="admin",
+        )
+        await SessionWaiter.trigger(build_picker_session_key(ev), pick_25)  # type: ignore[arg-type]
+        final_out = await rest_task
+        assert len(final_out) == 1 and "《KM候选作品5》" in final_out[0]
+
+        # 验证 /manga_sub_test 仅推送漫画合并转发本身，不再附加 "✅ 订阅 #1 测试推送成功..." 废话文本
+        test_ev = _FakeOneBotEvent(
+            "aiocqhttp",
+            "/manga_sub_test 1",
+            umo="qq_napcat:GroupMessage:777888",
+            group_id="777888",
+            sender_role="admin",
+        )
+        test_replies = [r async for r in plugin.cmd_manga_sub_test(test_ev)]  # type: ignore[arg-type]
+        assert test_replies == []
+        assert len(ctx.sent_proactive) == 1
+    finally:
+        await plugin.terminate()

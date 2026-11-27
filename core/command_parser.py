@@ -363,6 +363,7 @@ def parse_manga_command_flexible(raw_args: str) -> ParsedMangaCommand:
 
 
 _CANCEL_REPLY_TOKENS = {"0", "取消", "算了", "退出", "放弃", "q", "quit", "cancel", "exit"}
+_MORE_REPLY_TOKENS = {"显示更多", "更多", "查看更多", "more"}
 _SELECT_REPLY_RE = re.compile(
     r"^[/!！#＃]?(?:选|选择|第)?\s*(\d+)\s*(?:个|项|号|条|[.、])?(?:\s+(.+))?$"
 )
@@ -375,18 +376,22 @@ _NEW_COMMAND_RE = re.compile(
 def parse_candidate_selection_reply(
     raw_text: str,
     max_index: int,
+    *,
+    allow_more: bool = False,
 ) -> tuple[str, int | None, str]:
     """解析用户在候选列表后的回复文本，返回 `(动作类型, 0基下标, 附加话数)`。
 
-    动作类型：`"select"` | `"cancel"` | `"out_of_range"` | `"new_command"` | `"ignore"`
+    动作类型：`"select"` | `"more"` | `"cancel"` | `"out_of_range"` | `"new_command"` | `"ignore"`
     """
     s = (raw_text or "").strip()
     if not s:
         return ("ignore", None, "")
 
-    norm_cancel = s.lstrip("/!！#＃").strip().lower()
-    if norm_cancel in _CANCEL_REPLY_TOKENS:
+    norm_tok = s.lstrip("/!！#＃").strip().lower()
+    if norm_tok in _CANCEL_REPLY_TOKENS:
         return ("cancel", None, "")
+    if allow_more and norm_tok in _MORE_REPLY_TOKENS:
+        return ("more", None, "")
 
     if _NEW_COMMAND_RE.match(s):
         return ("new_command", None, "")
@@ -399,4 +404,6 @@ def parse_candidate_selection_reply(
     extra_spec = (m.group(2) or "").strip()
     if 1 <= idx <= max_index:
         return ("select", idx - 1, extra_spec)
+    if allow_more and idx == max_index + 1:
+        return ("more", None, extra_spec)
     return ("out_of_range", None, "")

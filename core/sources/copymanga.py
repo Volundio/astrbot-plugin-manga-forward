@@ -209,17 +209,25 @@ class CopymangaSource(BaseMangaSource):
             raise SourceThrottleError(f"拷贝漫画 API 限流：{throttled_msg}")
         raise RuntimeError(f"拷贝漫画 API 请求失败 ({path})：{last_err or '无可用节点'}")
 
-    async def search_manga(self, keyword: str) -> list[MangaCandidate]:
+    async def search_manga(
+        self,
+        keyword: str,
+        *,
+        limit: int = 12,
+        min_score: float = 0.35,
+    ) -> list[MangaCandidate]:
         queries = [keyword.strip()]
         trad_kw = to_traditional(keyword).strip()
         if trad_kw and trad_kw not in queries:
             queries.append(trad_kw)
 
         merged_by_id: dict[str, MangaCandidate] = {}
+        order_by_id: dict[str, int] = {}
+        seq = 0
         for q in queries:
             payload, _ = await self._api_get_json(
                 "/api/v3/search/comic",
-                params={"limit": 20, "offset": 0, "q": q, "platform": 2},
+                params={"limit": max(20, limit * 2), "offset": 0, "q": q, "platform": 2},
                 search_mode=True,
             )
             items = (payload.get("results") or {}).get("list") or []
@@ -241,8 +249,9 @@ class CopymangaSource(BaseMangaSource):
                     for a in raw_authors
                     if isinstance(a, dict) and a.get("name")
                 ]
-                score = score_title_match(keyword, name, aliases)
-                if score < 0.35:
+                extra_terms = [*aliases, *authors] if min_score < 0.35 else aliases
+                score = score_title_match(keyword, name, extra_terms)
+                if score < min_score:
                     continue
                 cand = MangaCandidate(
                     source=SourceId.COPYMANGA,
@@ -254,18 +263,26 @@ class CopymangaSource(BaseMangaSource):
                     match_score=score,
                     url=f"https://{self.cfg.web_domain}/comic/{pw}",
                 )
+                if pw not in order_by_id:
+                    order_by_id[pw] = seq
+                    seq += 1
                 prev = merged_by_id.get(pw)
                 if prev is None or cand.match_score > prev.match_score:
                     merged_by_id[pw] = cand
 
-            # 若原词已命中高置信度词条，无需再发第二次繁体查询
-            if any(c.match_score >= 0.90 for c in merged_by_id.values()):
+            # 若原词已命中高置信度词条且条数充足，无需再发第二次繁体查询
+            if any(c.match_score >= 0.90 for c in merged_by_id.values()) and (
+                min_score >= 0.35 or len(merged_by_id) >= limit
+            ):
                 break
 
-        results = sorted(merged_by_id.values(), key=lambda c: c.match_score, reverse=True)
+        results = sorted(
+            merged_by_id.values(),
+            key=lambda c: (-round(c.match_score, 4), order_by_id.get(c.manga_id, 999)),
+        )
         if not results:
             raise MangaNotFoundError(f"未检索到与「{keyword}」匹配的漫画")
-        return results[:12]
+        return results[: max(1, limit)]
 
     async def get_manga_by_id(self, manga_id: str) -> MangaCandidate:
         return MangaCandidate(

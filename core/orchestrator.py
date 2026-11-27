@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -655,6 +656,46 @@ class MangaForwardOrchestrator:
                 break
 
         return selected
+
+    async def search_per_source_options(
+        self,
+        query: str,
+        *,
+        forced_source: SourceId | None = None,
+        per_source_limit: int = 10,
+    ) -> list[tuple[SourceId, list[MangaCandidate]]]:
+        """点击「显示更多」时，按源优先级并发检索每个已启用漫画源最多 `per_source_limit`（默认 10）条结果。"""
+        cfg = self.current_config()
+        self._sync_runtime_limits(cfg)
+        clean_q = (query or "").strip()
+        cap = max(1, int(per_source_limit))
+        sources_order = cfg.enabled_sources_in_order(forced_source)
+        if not clean_q or not sources_order:
+            return []
+
+        secrets = self._collect_secrets(cfg)
+
+        async def _query_source(sid: SourceId) -> tuple[SourceId, list[MangaCandidate]]:
+            source = self._sources[sid]
+            try:
+                sig = inspect.signature(source.search_manga)
+                if "limit" in sig.parameters and "min_score" in sig.parameters:
+                    items = await source.search_manga(  # type: ignore[call-arg]
+                        clean_q,
+                        limit=cap,
+                        min_score=0.0,
+                    )
+                else:
+                    items = await source.search_manga(clean_q)
+                return sid, list(items[:cap])
+            except Exception as exc:
+                logger.debug(
+                    f"[{sid.display_name}] 扩展搜索跳过：{redact_secrets(str(exc), secrets)}"
+                )
+                return sid, []
+
+        grouped = await asyncio.gather(*(_query_source(sid) for sid in sources_order))
+        return list(grouped)
 
     async def search_subscription_candidates(
         self,

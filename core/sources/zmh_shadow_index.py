@@ -684,6 +684,7 @@ class ZmhShadowSearchClient:
         site_url: str,
         need_login_filter: str = "any",
         limit: int = 15,
+        min_score: float = 0.35,
     ) -> list[MangaCandidate]:
         """在 `zmh.shadows.de5.net` 索引中检索漫画并返回高置信度候选列表。"""
         origin, _ = self.parse_site_url(site_url)
@@ -762,12 +763,13 @@ class ZmhShadowSearchClient:
         scored: list[MangaCandidate] = []
         for doc_pos in recalled_docs:
             cand = self._extract_doc_candidate(idx, doc_pos)
-            cand.match_score = score_title_match(keyword, cand.title, cand.aliases)
-            if cand.match_score >= 0.35:
+            extra_terms = [*cand.aliases, *cand.authors] if min_score < 0.35 else cand.aliases
+            cand.match_score = score_title_match(keyword, cand.title, extra_terms)
+            if cand.match_score >= min_score:
                 scored.append(cand)
 
         scored.sort(
             key=lambda c: (round(c.match_score, 4), int(c.manga_id) if c.manga_id.isdigit() else 0),
             reverse=True,
         )
-        return scored[:limit]
+        return scored[: max(1, limit)]

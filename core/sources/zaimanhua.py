@@ -80,13 +80,20 @@ class ZaimanhuaSource(BaseMangaSource):
         headers.update(auth_headers)
         return headers
 
-    async def search_manga(self, keyword: str) -> list[MangaCandidate]:
+    async def search_manga(
+        self,
+        keyword: str,
+        *,
+        limit: int = 12,
+        min_score: float = 0.35,
+    ) -> list[MangaCandidate]:
         c = self.cfg
         candidates = await self._shadow_index.search(
             keyword,
             site_url=c.search_site_url,
             need_login_filter=c.need_login_filter,
-            limit=12,
+            limit=max(1, limit),
+            min_score=min_score,
         )
         if not candidates:
             raise MangaNotFoundError(f"未检索到与「{keyword}」匹配的漫画")

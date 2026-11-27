@@ -36,6 +36,7 @@ if __package__:
         MangaCandidate,
         MangaForwardError,
         ParsedMangaCommand,
+        SourceId,
     )
     from .core.onebot_sender import (
         extract_session_metadata,
@@ -43,6 +44,7 @@ if __package__:
         is_onebot11_event,
         recall_wait_tip,
         send_chapter_forward_batches,
+        send_expanded_search_forward,
         send_wait_tip,
     )
     from .core.orchestrator import MangaForwardOrchestrator
@@ -65,6 +67,7 @@ else:
         MangaCandidate,
         MangaForwardError,
         ParsedMangaCommand,
+        SourceId,
     )
     from core.onebot_sender import (
         extract_session_metadata,
@@ -72,6 +75,7 @@ else:
         is_onebot11_event,
         recall_wait_tip,
         send_chapter_forward_batches,
+        send_expanded_search_forward,
         send_wait_tip,
     )
     from core.orchestrator import MangaForwardOrchestrator
@@ -86,6 +90,7 @@ SUB_SCHEDULER_TICK_SEC = 15.0
 SUB_STARTUP_GRACE_SEC = 20.0
 CANDIDATE_SELECT_TIMEOUT_SEC = 60
 TOP_CANDIDATES_LIMIT = 5
+EXPANDED_PER_SOURCE_LIMIT = 10
 
 _ON_TOKENS = {"on", "true", "1", "yes", "y", "enable", "开启", "启用", "恢复"}
 _OFF_TOKENS = {"off", "false", "0", "no", "n", "disable", "关闭", "禁用", "暂停"}
@@ -136,8 +141,9 @@ def _format_candidate_options_text(
     is_subscription: bool,
     chapter_spec: str = "",
 ) -> str:
-    """构造展示给用户的前 5 个候选漫画条目列表文本。"""
+    """构造展示给用户的前 N 个候选漫画条目列表文本（末尾附带「显示更多」选项）。"""
     n = len(options)
+    more_no = n + 1
     if is_subscription:
         header = f"🔍 搜索「{query}」找到最靠前的 {n} 个可订阅条目："
     elif chapter_spec:
@@ -149,18 +155,19 @@ def _format_candidate_options_text(
     for idx, cand in enumerate(options, start=1):
         author_str = f" — {' / '.join(cand.authors[:2])}" if cand.authors else ""
         lines.append(f"{idx}. 《{cand.title}》 [{cand.source.display_name}]{author_str}")
+    lines.append(f"{more_no}. 显示更多（各站点分别列出最多 {EXPANDED_PER_SOURCE_LIMIT} 条）")
 
     if is_subscription:
         lines.append(
-            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内直接回复序号（1-{n}）确认订阅具体条目，回复 0 或「取消」退出。"
+            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内直接回复序号（1-{more_no}）选择，回复 0 或「取消」退出。"
         )
     elif chapter_spec:
         lines.append(
-            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内直接回复序号（1-{n}）选择具体条目（或回复「序号 话数」改选话数），回复 0 或「取消」退出。"
+            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内直接回复序号（1-{more_no}）选择（或回复「序号 话数」改选话数），回复 0 或「取消」退出。"
         )
     else:
         lines.append(
-            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内回复「序号 话数」（如：1 第1话 / 1 1-5话），或仅回复序号（1-{n}）获取最新话；回复 0 取消。"
+            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内回复「序号 话数」（如：1 第1话 / 1 1-5话），或回复序号（1-{more_no}）；回复 0 取消。"
         )
     return "\n".join(lines)
 
@@ -309,8 +316,13 @@ class MangaForwardPlugin(Star):
         self,
         event: AstrMessageEvent,
         options: list[MangaCandidate],
+        *,
+        query: str,
+        forced_source: SourceId | None,
+        is_subscription: bool,
+        chapter_spec: str = "",
     ) -> tuple[str, MangaCandidate | None, str]:
-        """挂起等待用户在 `1..len(options)` 中回复序号选择具体条目，返回 `(状态, 选定条目, 附加话数)`。"""
+        """挂起等待用户回复序号选择具体条目（支持触发「显示更多」将三站点各 10 条结果合并转发）。"""
         session_key = build_picker_session_key(event)
         existing = USER_SESSIONS.get(session_key)
         if existing is not None:
@@ -322,6 +334,8 @@ class MangaForwardPlugin(Star):
         waiter = SessionWaiter(s_filter, session_key, record_history_chains=False)
         self._active_waiters.add(waiter)
 
+        current_options: list[MangaCandidate] = list(options)
+        can_expand = True
         outcome_status = "timeout"
         chosen_cand: MangaCandidate | None = None
         extra_spec = ""
@@ -330,16 +344,40 @@ class MangaForwardPlugin(Star):
             controller: SessionController,
             reply_event: AstrMessageEvent,
         ) -> None:
-            nonlocal outcome_status, chosen_cand, extra_spec
+            nonlocal current_options, can_expand, outcome_status, chosen_cand, extra_spec
             action, idx, parsed_extra = parse_candidate_selection_reply(
                 _event_raw_text(reply_event),
-                len(options),
+                len(current_options),
+                allow_more=can_expand,
             )
             if action == "select" and idx is not None:
                 outcome_status = "selected"
-                chosen_cand = options[idx]
-                extra_spec = parsed_extra
+                chosen_cand = current_options[idx]
+                if parsed_extra:
+                    extra_spec = parsed_extra
                 controller.stop()
+                return
+            if action == "more":
+                if parsed_extra:
+                    extra_spec = parsed_extra
+                per_source = await self._orchestrator.search_per_source_options(
+                    query,
+                    forced_source=forced_source,
+                    per_source_limit=EXPANDED_PER_SOURCE_LIMIT,
+                )
+                target_ev = reply_event if hasattr(reply_event, "send") else event
+                expanded_flat = await send_expanded_search_forward(
+                    target_ev,
+                    query,
+                    per_source,
+                    is_subscription=is_subscription,
+                    chapter_spec=extra_spec or chapter_spec,
+                    timeout_sec=CANDIDATE_SELECT_TIMEOUT_SEC,
+                )
+                if expanded_flat:
+                    current_options = expanded_flat
+                    can_expand = False
+                controller.keep(timeout=CANDIDATE_SELECT_TIMEOUT_SEC, reset_timeout=True)
                 return
             if action == "cancel":
                 outcome_status = "cancelled"
@@ -353,10 +391,12 @@ class MangaForwardPlugin(Star):
                         get_q().put_nowait(copy.copy(reply_event))
                 controller.stop()
                 return
+
+            max_valid = len(current_options) + (1 if can_expand else 0)
             if action == "out_of_range":
                 await send_wait_tip(
                     reply_event,
-                    f"⚠️ 序号超出范围，请回复 1~{len(options)} 选择条目，或回复 0 取消。",
+                    f"⚠️ 序号超出范围，请回复 1~{max_valid} 之间的序号，或回复 0 取消。",
                 )
                 controller.keep(timeout=CANDIDATE_SELECT_TIMEOUT_SEC, reset_timeout=True)
                 return
@@ -366,7 +406,7 @@ class MangaForwardPlugin(Star):
             if not group_id:
                 await send_wait_tip(
                     reply_event,
-                    f"💡 请回复序号 1~{len(options)} 选择具体条目，或回复 0 取消。",
+                    f"💡 请回复序号 1~{max_valid} 选择具体条目，或回复 0 取消。",
                 )
                 controller.keep(timeout=CANDIDATE_SELECT_TIMEOUT_SEC, reset_timeout=True)
             else:
@@ -436,7 +476,14 @@ class MangaForwardPlugin(Star):
                     chapter_spec=parsed_cmd.chapter_spec,
                 )
             )
-            status, chosen, reply_chap_spec = await self._wait_candidate_selection(event, options)
+            status, chosen, reply_chap_spec = await self._wait_candidate_selection(
+                event,
+                options,
+                query=parsed_cmd.manga_query,
+                forced_source=parsed_cmd.forced_source,
+                is_subscription=False,
+                chapter_spec=parsed_cmd.chapter_spec,
+            )
             if status == "cancelled":
                 yield event.plain_result("❎ 已取消本次漫画点播。")
                 return
@@ -573,7 +620,13 @@ class MangaForwardPlugin(Star):
                     is_subscription=True,
                 )
             )
-            status, chosen, _ = await self._wait_candidate_selection(event, options)
+            status, chosen, _ = await self._wait_candidate_selection(
+                event,
+                options,
+                query=sub_cmd.manga_query,
+                forced_source=sub_cmd.forced_source,
+                is_subscription=True,
+            )
             if status == "cancelled":
                 yield event.plain_result("❎ 已取消新增订阅。")
                 return
@@ -773,10 +826,7 @@ class MangaForwardPlugin(Star):
                 f"⏳ 正在执行订阅 #{sub_id} 测试推送，请稍候…",
             )
         try:
-            rec = await self._sub_service.test_push_subscription(sub_id, umo_scope=umo)
-            yield event.plain_result(
-                f"✅ 订阅 #{sub_id} 测试推送成功：《{rec.manga_title}》 {rec.chapter_title}"
-            )
+            await self._sub_service.test_push_subscription(sub_id, umo_scope=umo)
         except MangaForwardError as exc:
             yield event.plain_result(f"❌ {redact_secrets(str(exc), secrets)}")
         except Exception as exc:
@@ -822,14 +872,10 @@ class MangaForwardPlugin(Star):
                 yield event.plain_result(
                     f"✅ 已完成检查（共 {summary.checked_mangas} 部漫画），暂无新章节更新。"
                 )
-            else:
-                msg = (
-                    f"🔔 检查完成：共检查 {summary.checked_mangas} 部漫画，"
-                    f"发现更新 {summary.updates_detected} 话，已推送 {summary.pushed_success} 次。"
+            elif summary.errors:
+                yield event.plain_result(
+                    "⚠️ 部分漫画检查出现异常：\n" + "\n".join(summary.errors[:3])
                 )
-                if summary.errors:
-                    msg += "\n⚠️ 部分检查异常：\n" + "\n".join(summary.errors[:3])
-                yield event.plain_result(msg)
         finally:
             if wait_msg_id is not None and cfg.delivery.recall_wait_tip:
                 await recall_wait_tip(event, wait_msg_id)
