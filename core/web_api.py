@@ -296,10 +296,10 @@ class SubscriptionWebApi:
             else None
         )
         try:
-            cands = await self._orchestrator.search_subscription_candidates(
+            cands = await self._orchestrator.search_top_manga_options(
                 query,
                 forced_source=forced,
-                max_per_source=6,
+                limit=5,
             )
             return _ok(
                 {
@@ -355,6 +355,10 @@ class SubscriptionWebApi:
             str(getattr(request, "username", "") or "admin") if request is not None else "admin"
         )
 
+        pinned_opt = (
+            bool(body["pinned_source"]) if isinstance(body.get("pinned_source"), bool) else None
+        )
+
         try:
             saved, created, total_chaps = await self._service.add_subscription(
                 umo=umo,
@@ -362,6 +366,7 @@ class SubscriptionWebApi:
                 query=query or (explicit_id or ""),
                 forced_source=forced,
                 explicit_manga_id=explicit_id,
+                pinned_source=pinned_opt,
                 push_mode_override=push_mode_override,
                 bot_self_id=bot_self_id,
                 created_by=f"webui:{username}",
@@ -566,9 +571,9 @@ class SubscriptionWebApi:
         if "max_catchup_chapters" in body:
             sub_section["max_catchup_chapters"] = _clamp_int(
                 body["max_catchup_chapters"],
-                3,
-                1,
-                20,
+                0,
+                0,
+                500,
             )
 
         save_async = getattr(raw_cfg, "save_config_async", None)

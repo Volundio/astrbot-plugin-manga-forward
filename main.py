@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import time
 from pathlib import Path
 from typing import Any
@@ -11,18 +12,31 @@ from typing import Any
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
+from astrbot.core.utils.session_waiter import (
+    FILTERS,
+    USER_SESSIONS,
+    SessionController,
+    SessionFilter,
+    SessionWaiter,
+)
 
 if __package__:
     from .core.command_parser import (
         SUB_USAGE_TEXT,
         extract_args_after_command,
         extract_args_after_named_command,
-        parse_manga_command,
+        parse_candidate_selection_reply,
+        parse_manga_command_flexible,
         parse_sub_add_command,
     )
     from .core.config import redact_secrets
     from .core.image_downloader import TempDirManager
-    from .core.models import CommandUsageError, MangaForwardError
+    from .core.models import (
+        CommandUsageError,
+        MangaCandidate,
+        MangaForwardError,
+        ParsedMangaCommand,
+    )
     from .core.onebot_sender import (
         extract_session_metadata,
         has_subscription_manage_permission,
@@ -40,12 +54,18 @@ else:
         SUB_USAGE_TEXT,
         extract_args_after_command,
         extract_args_after_named_command,
-        parse_manga_command,
+        parse_candidate_selection_reply,
+        parse_manga_command_flexible,
         parse_sub_add_command,
     )
     from core.config import redact_secrets
     from core.image_downloader import TempDirManager
-    from core.models import CommandUsageError, MangaForwardError
+    from core.models import (
+        CommandUsageError,
+        MangaCandidate,
+        MangaForwardError,
+        ParsedMangaCommand,
+    )
     from core.onebot_sender import (
         extract_session_metadata,
         has_subscription_manage_permission,
@@ -64,6 +84,8 @@ TEMP_GC_INTERVAL_SEC = 60.0
 TEMP_SCOPE_TTL_SEC = 180.0
 SUB_SCHEDULER_TICK_SEC = 15.0
 SUB_STARTUP_GRACE_SEC = 20.0
+CANDIDATE_SELECT_TIMEOUT_SEC = 60
+TOP_CANDIDATES_LIMIT = 5
 
 _ON_TOKENS = {"on", "true", "1", "yes", "y", "enable", "开启", "启用", "恢复"}
 _OFF_TOKENS = {"off", "false", "0", "no", "n", "disable", "关闭", "禁用", "暂停"}
@@ -86,6 +108,61 @@ def _event_raw_text(event: AstrMessageEvent) -> str:
     return (
         event.get_message_str() if hasattr(event, "get_message_str") else event.message_str
     ) or ""
+
+
+def build_picker_session_key(event: AstrMessageEvent) -> str:
+    """生成绑定到具体 `(umo, sender_id)` 的交互选择会话键，互不干扰群内其他成员。"""
+    umo, _, _ = extract_session_metadata(event)
+    sender_id = str(getattr(event, "get_sender_id", lambda: "")() or "").strip() or "0"
+    return f"{PLUGIN_NAME}:pick:{umo}:{sender_id}"
+
+
+class _SenderSelectionFilter(SessionFilter):
+    """仅匹配发起点播/订阅指令的同一会话、同一发送者的后续回复消息。"""
+
+    def __init__(self, target_key: str) -> None:
+        self._target_key = target_key
+
+    def filter(self, event: AstrMessageEvent) -> str:
+        if not is_onebot11_event(event):
+            return ""
+        return self._target_key if build_picker_session_key(event) == self._target_key else ""
+
+
+def _format_candidate_options_text(
+    query: str,
+    options: list[MangaCandidate],
+    *,
+    is_subscription: bool,
+    chapter_spec: str = "",
+) -> str:
+    """构造展示给用户的前 5 个候选漫画条目列表文本。"""
+    n = len(options)
+    if is_subscription:
+        header = f"🔍 搜索「{query}」找到最靠前的 {n} 个可订阅条目："
+    elif chapter_spec:
+        header = f"🔍 搜索「{query}」找到最靠前的 {n} 个条目（待点播：{chapter_spec}）："
+    else:
+        header = f"🔍 搜索「{query}」找到最靠前的 {n} 个条目："
+
+    lines = [header]
+    for idx, cand in enumerate(options, start=1):
+        author_str = f" — {' / '.join(cand.authors[:2])}" if cand.authors else ""
+        lines.append(f"{idx}. 《{cand.title}》 [{cand.source.display_name}]{author_str}")
+
+    if is_subscription:
+        lines.append(
+            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内直接回复序号（1-{n}）确认订阅具体条目，回复 0 或「取消」退出。"
+        )
+    elif chapter_spec:
+        lines.append(
+            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内直接回复序号（1-{n}）选择具体条目（或回复「序号 话数」改选话数），回复 0 或「取消」退出。"
+        )
+    else:
+        lines.append(
+            f"💡 请在 {CANDIDATE_SELECT_TIMEOUT_SEC} 秒内回复「序号 话数」（如：1 第1话 / 1 1-5话），或仅回复序号（1-{n}）获取最新话；回复 0 取消。"
+        )
+    return "\n".join(lines)
 
 
 class MangaForwardPlugin(Star):
@@ -122,6 +199,7 @@ class MangaForwardPlugin(Star):
         self._web_api.register_routes()
         self._gc_task: asyncio.Task[None] | None = None
         self._sub_poll_task: asyncio.Task[None] | None = None
+        self._active_waiters: set[SessionWaiter] = set()
         self._stop_event = asyncio.Event()
         self._terminated = False
 
@@ -211,6 +289,10 @@ class MangaForwardPlugin(Star):
         """插件停用/重载生命周期钩子：幂等取消后台任务、注销 Web API 并清扫非活跃临时目录。"""
         self._terminated = True
         self._stop_event.set()
+        for waiter in list(self._active_waiters):
+            with contextlib.suppress(Exception):
+                waiter._cleanup()
+        self._active_waiters.clear()
         for task in (self._gc_task, self._sub_poll_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -222,6 +304,82 @@ class MangaForwardPlugin(Star):
         await self._orchestrator.close()
         with contextlib.suppress(Exception):
             await self._temp_mgr.cleanup_expired(force_all_inactive=True)
+
+    async def _wait_candidate_selection(
+        self,
+        event: AstrMessageEvent,
+        options: list[MangaCandidate],
+    ) -> tuple[str, MangaCandidate | None, str]:
+        """挂起等待用户在 `1..len(options)` 中回复序号选择具体条目，返回 `(状态, 选定条目, 附加话数)`。"""
+        session_key = build_picker_session_key(event)
+        existing = USER_SESSIONS.get(session_key)
+        if existing is not None:
+            with contextlib.suppress(Exception):
+                existing._cleanup()
+
+        s_filter = _SenderSelectionFilter(session_key)
+        FILTERS.append(s_filter)
+        waiter = SessionWaiter(s_filter, session_key, record_history_chains=False)
+        self._active_waiters.add(waiter)
+
+        outcome_status = "timeout"
+        chosen_cand: MangaCandidate | None = None
+        extra_spec = ""
+
+        async def _on_reply(
+            controller: SessionController,
+            reply_event: AstrMessageEvent,
+        ) -> None:
+            nonlocal outcome_status, chosen_cand, extra_spec
+            action, idx, parsed_extra = parse_candidate_selection_reply(
+                _event_raw_text(reply_event),
+                len(options),
+            )
+            if action == "select" and idx is not None:
+                outcome_status = "selected"
+                chosen_cand = options[idx]
+                extra_spec = parsed_extra
+                controller.stop()
+                return
+            if action == "cancel":
+                outcome_status = "cancelled"
+                controller.stop()
+                return
+            if action == "new_command":
+                outcome_status = "superseded"
+                get_q = getattr(self.context, "get_event_queue", None)
+                if callable(get_q):
+                    with contextlib.suppress(Exception):
+                        get_q().put_nowait(copy.copy(reply_event))
+                controller.stop()
+                return
+            if action == "out_of_range":
+                await send_wait_tip(
+                    reply_event,
+                    f"⚠️ 序号超出范围，请回复 1~{len(options)} 选择条目，或回复 0 取消。",
+                )
+                controller.keep(timeout=CANDIDATE_SELECT_TIMEOUT_SEC, reset_timeout=True)
+                return
+
+            # 非数字普通文本：私聊下温和提示，群聊下不打扰正常聊天仅维持原剩余超时时间
+            group_id = str(getattr(reply_event, "get_group_id", lambda: "")() or "").strip()
+            if not group_id:
+                await send_wait_tip(
+                    reply_event,
+                    f"💡 请回复序号 1~{len(options)} 选择具体条目，或回复 0 取消。",
+                )
+                controller.keep(timeout=CANDIDATE_SELECT_TIMEOUT_SEC, reset_timeout=True)
+            else:
+                controller.keep(timeout=0, reset_timeout=False)
+
+        try:
+            await waiter.register_wait(_on_reply, timeout=CANDIDATE_SELECT_TIMEOUT_SEC)
+        except TimeoutError:
+            outcome_status = "timeout"
+        finally:
+            self._active_waiters.discard(waiter)
+
+        return outcome_status, chosen_cand, extra_spec
 
     def _secrets_list(self) -> list[str]:
         cfg = self._orchestrator.current_config()
@@ -236,29 +394,84 @@ class MangaForwardPlugin(Star):
     @filter.command("manga")
     @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
     async def cmd_manga(self, event: AstrMessageEvent):
-        """解析整话漫画并通过合并消息按序推送。用法：manga <漫画名> <第几话>"""
+        """解析整话漫画并通过合并消息按序推送。用法：manga <漫画名> [第几话]"""
         if not is_onebot11_event(event):
             return
 
         raw_args = extract_args_after_command(_event_raw_text(event))
         try:
-            parsed_cmd = parse_manga_command(raw_args)
+            parsed_cmd = parse_manga_command_flexible(raw_args)
         except CommandUsageError as exc:
             yield event.plain_result(str(exc))
             return
 
         cfg = self._orchestrator.current_config()
         secrets = self._secrets_list()
+        preferred_cand: MangaCandidate | None = None
+
+        # 仅靠漫画名（未指定如 zmh:57069 的明确条目 ID）时，列出最靠前的 5 个候选条目供用户选择
+        if not parsed_cmd.explicit_manga_id:
+            try:
+                options = await self._orchestrator.search_top_manga_options(
+                    parsed_cmd.manga_query,
+                    forced_source=parsed_cmd.forced_source,
+                    limit=TOP_CANDIDATES_LIMIT,
+                )
+            except Exception as exc:
+                safe_err = redact_secrets(str(exc), secrets)
+                yield event.plain_result(f"❌ 检索漫画失败：{safe_err}")
+                return
+
+            if not options:
+                yield event.plain_result(
+                    f"❌ 未在已启用漫画源中检索到与「{parsed_cmd.manga_query}」相关的漫画。"
+                )
+                return
+
+            yield event.plain_result(
+                _format_candidate_options_text(
+                    parsed_cmd.manga_query,
+                    options,
+                    is_subscription=False,
+                    chapter_spec=parsed_cmd.chapter_spec,
+                )
+            )
+            status, chosen, reply_chap_spec = await self._wait_candidate_selection(event, options)
+            if status == "cancelled":
+                yield event.plain_result("❎ 已取消本次漫画点播。")
+                return
+            if status == "timeout":
+                yield event.plain_result("⌛ 选择超时，已自动取消本次漫画点播。")
+                return
+            if status != "selected" or chosen is None:
+                return
+
+            preferred_cand = chosen
+            final_spec = reply_chap_spec or parsed_cmd.chapter_spec or "最新话"
+            parsed_cmd = ParsedMangaCommand(
+                manga_query=chosen.title,
+                chapter_spec=final_spec,
+                forced_source=parsed_cmd.forced_source,
+                explicit_manga_id=None,
+            )
+        elif not parsed_cmd.chapter_spec:
+            parsed_cmd = ParsedMangaCommand(
+                manga_query=parsed_cmd.manga_query,
+                chapter_spec="最新话",
+                forced_source=parsed_cmd.forced_source,
+                explicit_manga_id=parsed_cmd.explicit_manga_id,
+            )
 
         wait_msg_id: int | None = None
         if cfg.delivery.send_wait_tip:
-            src_hint = (
-                f"（指定源：{parsed_cmd.forced_source.display_name}）"
-                if parsed_cmd.forced_source
-                else ""
+            target_src_name = (
+                preferred_cand.source.display_name
+                if preferred_cand is not None
+                else (parsed_cmd.forced_source.display_name if parsed_cmd.forced_source else "")
             )
+            src_hint = f"（来源：{target_src_name}）" if target_src_name else ""
             tip_text = (
-                f"⏳ 正在检索并拉取《{parsed_cmd.manga_query}》"
+                f"⏳ 正在拉取《{parsed_cmd.manga_query}》"
                 f" {parsed_cmd.chapter_spec}{src_hint}，请稍候…"
             )
             wait_msg_id = await send_wait_tip(event, tip_text)
@@ -271,6 +484,7 @@ class MangaForwardPlugin(Star):
                 parsed_cmd,
                 temp_scope,
                 umo=str(umo) if umo else None,
+                preferred_candidate=preferred_cand,
             ):
                 await send_chapter_forward_batches(
                     event,
@@ -331,14 +545,53 @@ class MangaForwardPlugin(Star):
         umo, session_label, bot_uin = extract_session_metadata(event)
         sender_id = str(getattr(event, "get_sender_id", lambda: "")() or "").strip()
         secrets = self._secrets_list()
+        preferred_cand: MangaCandidate | None = None
+
+        # 仅靠漫画名（未指定 --id 或 zmh:xxx 明确条目 ID）时，列出最靠前的 5 个候选条目供用户确认
+        if not sub_cmd.explicit_manga_id:
+            try:
+                options = await self._orchestrator.search_top_manga_options(
+                    sub_cmd.manga_query,
+                    forced_source=sub_cmd.forced_source,
+                    limit=TOP_CANDIDATES_LIMIT,
+                )
+            except Exception as exc:
+                safe_err = redact_secrets(str(exc), secrets)
+                yield event.plain_result(f"❌ 检索漫画失败：{safe_err}")
+                return
+
+            if not options:
+                yield event.plain_result(
+                    f"❌ 未在已启用漫画源中检索到与「{sub_cmd.manga_query}」相关的漫画。"
+                )
+                return
+
+            yield event.plain_result(
+                _format_candidate_options_text(
+                    sub_cmd.manga_query,
+                    options,
+                    is_subscription=True,
+                )
+            )
+            status, chosen, _ = await self._wait_candidate_selection(event, options)
+            if status == "cancelled":
+                yield event.plain_result("❎ 已取消新增订阅。")
+                return
+            if status == "timeout":
+                yield event.plain_result("⌛ 选择超时，已自动取消新增订阅。")
+                return
+            if status != "selected" or chosen is None:
+                return
+            preferred_cand = chosen
 
         try:
             saved, created, total_chaps = await self._sub_service.add_subscription(
                 umo=umo,
                 session_label=session_label,
-                query=sub_cmd.manga_query,
+                query=preferred_cand.title if preferred_cand is not None else sub_cmd.manga_query,
                 forced_source=sub_cmd.forced_source,
                 explicit_manga_id=sub_cmd.explicit_manga_id,
+                preferred_candidate=preferred_cand,
                 push_mode_override=sub_cmd.push_mode_override,
                 bot_self_id=bot_uin,
                 created_by=sender_id,

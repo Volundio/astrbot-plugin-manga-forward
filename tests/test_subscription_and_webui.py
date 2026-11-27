@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,13 +12,19 @@ from urllib.parse import urlencode
 import astrbot.api.message_components as Comp
 import pytest
 from astrbot.api.web import PluginRequest, bind_request_context
+from astrbot.core.utils.session_waiter import SessionWaiter
 from starlette.requests import Request as StarletteRequest
 
 from core.chapter_matcher import (
     find_new_chapters_since,
     pick_latest_subscription_chapter,
 )
-from core.command_parser import parse_sub_add_command
+from core.command_parser import (
+    parse_candidate_selection_reply,
+    parse_manga_command_flexible,
+    parse_sub_add_command,
+)
+from core.config import PluginConfig
 from core.http_client import HttpResponseData
 from core.image_downloader import ChapterImageDownloader
 from core.models import (
@@ -29,7 +36,7 @@ from core.models import (
     SourceId,
 )
 from core.sources.base import BaseMangaSource
-from main import MangaForwardPlugin
+from main import MangaForwardPlugin, build_picker_session_key
 
 VALID_PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n"
@@ -287,11 +294,20 @@ def _decode_json_response(resp: Any) -> dict[str, Any]:
 
 
 def test_subscription_chapter_watermark_and_command_parser() -> None:
-    """验证订阅基准水位过滤卷/特典/试看，以及增量检测防旧话重传误报与连更截断。"""
+    """验证订阅基准水位过滤卷/特典/试看、默认不限制连更补推，以及候选回复解析。"""
+    default_cfg = PluginConfig.from_mapping({})
+    assert default_cfg.subscription.max_catchup_chapters == 0
+
     parsed = parse_sub_add_command("“女朋友、借我一下” -s 再漫画 --mode full")
     assert parsed.manga_query == "女朋友、借我一下"
     assert parsed.forced_source == SourceId.ZAIMANHUA
     assert parsed.push_mode_override == "full_chapter"
+
+    name_only = parse_manga_command_flexible("刀剑神域")
+    assert name_only.manga_query == "刀剑神域" and name_only.chapter_spec == ""
+    assert parse_candidate_selection_reply("2 第5话", 5) == ("select", 1, "第5话")
+    assert parse_candidate_selection_reply("0", 5) == ("cancel", None, "")
+    assert parse_candidate_selection_reply("8", 5) == ("out_of_range", None, "")
 
     chaps = [
         ChapterInfo(chapter_id="c84", title="第84话", number=84.0, kind=ChapterKind.CHAPTER),
@@ -338,14 +354,23 @@ def test_subscription_chapter_watermark_and_command_parser() -> None:
         == []
     )
 
-    # 正式更新 85.5 话、86 话、87 话、88 话，max_catchup=3 应按阅读顺序截取最新 3 话 (86 -> 87 -> 88)
+    # 正式更新 85.5 话、86 话、87 话、88 话：默认 max_catchup=0 不限制，按阅读顺序返回全部 4 话；指定 max_catchup=3 则取最新 3 话
     chaps_burst = chaps_reupload + [
         ChapterInfo(chapter_id="c85_5", title="第85.5话", number=85.5, kind=ChapterKind.CHAPTER),
         ChapterInfo(chapter_id="c86", title="第86话", number=86.0, kind=ChapterKind.CHAPTER),
         ChapterInfo(chapter_id="c87", title="第87话", number=87.0, kind=ChapterKind.CHAPTER),
         ChapterInfo(chapter_id="c88", title="第88话", number=88.0, kind=ChapterKind.CHAPTER),
     ]
-    burst_new = find_new_chapters_since(
+    burst_unlimited = find_new_chapters_since(
+        chaps_burst,
+        last_chapter_id="c85",
+        last_chapter_number=85.0,
+        last_part_number=None,
+        seen_chapter_ids=["c84", "c85"],
+    )
+    assert [c.chapter_id for c in burst_unlimited] == ["c85_5", "c86", "c87", "c88"]
+
+    burst_capped = find_new_chapters_since(
         chaps_burst,
         last_chapter_id="c85",
         last_chapter_number=85.0,
@@ -353,7 +378,31 @@ def test_subscription_chapter_watermark_and_command_parser() -> None:
         seen_chapter_ids=["c84", "c85"],
         max_catchup=3,
     )
-    assert [c.chapter_id for c in burst_new] == ["c86", "c87", "c88"]
+    assert [c.chapter_id for c in burst_capped] == ["c86", "c87", "c88"]
+
+
+async def _run_interactive_choice(
+    gen: Any,
+    origin_event: _FakeOneBotEvent,
+    reply_text: str,
+) -> list[str]:
+    """驱动带前 5 项候选菜单的指令生成器：先取菜单，再模拟同一用户回复序号。"""
+    menu = await anext(gen)
+
+    async def _rest() -> list[str]:
+        return [r async for r in gen]
+
+    task = asyncio.create_task(_rest())
+    await asyncio.sleep(0.01)
+    reply_ev = _FakeOneBotEvent(
+        origin_event.get_platform_name(),
+        reply_text,
+        umo=origin_event.unified_msg_origin,
+        group_id=origin_event.get_group_id(),
+        sender_id=origin_event.get_sender_id(),
+    )
+    await SessionWaiter.trigger(build_picker_session_key(origin_event), reply_ev)  # type: ignore[arg-type]
+    return [menu, *(await task)]
 
 
 @pytest.mark.asyncio
@@ -409,7 +458,7 @@ async def test_subscription_commands_permissions_shared_poll_and_retry(
         member_out = [r async for r in plugin.cmd_manga_sub(member_ev)]  # type: ignore[arg-type]
         assert len(member_out) == 1 and "权限不足" in member_out[0]
 
-        # 3. 群管理员在群 1 订阅 + 私聊用户订阅同一部漫画
+        # 3. 群管理员在群 1 仅靠漫画名订阅（弹出前 N 项候选，回复 1 确认） + 私聊用户订阅同一部漫画
         grp1_ev = _FakeOneBotEvent(
             "aiocqhttp",
             "/manga_sub 黑暗集会",
@@ -417,9 +466,14 @@ async def test_subscription_commands_permissions_shared_poll_and_retry(
             group_id="777888",
             sender_role="admin",
         )
-        grp1_out = [r async for r in plugin.cmd_manga_sub(grp1_ev)]  # type: ignore[arg-type]
-        assert "已新增漫画订阅 #1" in grp1_out[0]
-        assert "第85话" in grp1_out[0]
+        grp1_out = await _run_interactive_choice(
+            plugin.cmd_manga_sub(grp1_ev),  # type: ignore[arg-type]
+            grp1_ev,
+            "1",
+        )
+        assert "1. 《黑暗集会》 [再漫画]" in grp1_out[0]
+        assert "已新增漫画订阅 #1" in grp1_out[1]
+        assert "第85话" in grp1_out[1]
 
         priv_ev = _FakeOneBotEvent(
             "aiocqhttp",
@@ -429,8 +483,28 @@ async def test_subscription_commands_permissions_shared_poll_and_retry(
             sender_id="999001",
             sender_role="member",
         )
-        priv_out = [r async for r in plugin.cmd_manga_sub(priv_ev)]  # type: ignore[arg-type]
-        assert "已新增漫画订阅 #2" in priv_out[0]
+        priv_out = await _run_interactive_choice(
+            plugin.cmd_manga_sub(priv_ev),  # type: ignore[arg-type]
+            priv_ev,
+            "1",
+        )
+        assert "已新增漫画订阅 #2" in priv_out[1]
+
+        # 3b. 验证仅输入漫画名点播 `/manga 黑暗集会`：展示前 N 个候选条目，回复 `1 第85话` 即拉取指定条目与话数
+        order_ev = _FakeOneBotEvent(
+            "aiocqhttp",
+            "/manga 黑暗集会",
+            umo="qq_napcat:GroupMessage:777888",
+            group_id="777888",
+            sender_role="member",
+        )
+        order_out = await _run_interactive_choice(
+            plugin.cmd_manga(order_ev),  # type: ignore[arg-type]
+            order_ev,
+            "1 第85话",
+        )
+        assert "1. 《黑暗集会》 [再漫画]" in order_out[0]
+        assert len(order_ev.sent_chains) == 1
 
         # 4. 查看当前群订阅列表
         list_out = [r async for r in plugin.cmd_manga_subs(grp1_ev)]  # type: ignore[arg-type]
@@ -667,3 +741,57 @@ async def test_webui_plugin_page_assets_and_web_api_endpoints(
         await plugin.terminate()
         # terminate 后本插件注册的 Web API 已干净注销
         assert ctx.registered_web_apis == []
+
+
+@pytest.mark.asyncio
+async def test_top_5_search_options_distinct_works_and_source_fill(tmp_path: Path) -> None:
+    """验证搜索前 5 项候选排序：第一轮优先展示不同作品（去重同名），不足 5 项时再补齐其余多源条目。"""
+    from core.orchestrator import MangaForwardOrchestrator
+
+    class _ManySource(_DynamicSubSource):
+        def __init__(self, source_id: SourceId, cands: list[MangaCandidate]) -> None:
+            super().__init__(source_id)
+            self._cands = cands
+
+        async def search_manga(self, keyword: str) -> list[MangaCandidate]:
+            return list(self._cands)
+
+    orch = MangaForwardOrchestrator(tmp_path, lambda: {})
+    try:
+        orch._sources = {  # type: ignore[assignment]
+            SourceId.ZAIMANHUA: _ManySource(
+                SourceId.ZAIMANHUA,
+                [
+                    MangaCandidate(
+                        SourceId.ZAIMANHUA, "z1", "刀剑神域 Progressive", match_score=0.90
+                    ),
+                    MangaCandidate(
+                        SourceId.ZAIMANHUA, "z2", "刀剑神域 Alicization", match_score=0.86
+                    ),
+                    MangaCandidate(SourceId.ZAIMANHUA, "z3", "刀剑神域 圣母圣咏", match_score=0.82),
+                    MangaCandidate(SourceId.ZAIMANHUA, "z4", "刀剑神域 幽灵子弹", match_score=0.78),
+                ],
+            ),
+            SourceId.COPYMANGA: _ManySource(
+                SourceId.COPYMANGA,
+                [
+                    # 繁体同名作品在第一轮去重中不挤占独立作品名额
+                    MangaCandidate(
+                        SourceId.COPYMANGA, "c1", "刀劍神域 Progressive", match_score=0.90
+                    ),
+                    MangaCandidate(SourceId.COPYMANGA, "c5", "刀剑神域 妖精之舞", match_score=0.75),
+                ],
+            ),
+            SourceId.KOMIIC: _ManySource(SourceId.KOMIIC, []),
+        }
+        top5 = await orch.search_top_manga_options("刀剑神域", limit=5)
+        assert len(top5) == 5
+        assert [(c.source, c.manga_id) for c in top5] == [
+            (SourceId.ZAIMANHUA, "z1"),
+            (SourceId.ZAIMANHUA, "z2"),
+            (SourceId.ZAIMANHUA, "z3"),
+            (SourceId.ZAIMANHUA, "z4"),
+            (SourceId.COPYMANGA, "c5"),
+        ]
+    finally:
+        await orch.close()

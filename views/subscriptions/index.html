@@ -186,9 +186,9 @@
               </div>
 
               <div class="form-item">
-                <label class="form-label" for="cfgCatchup">单次连更最大自动补推话数</label>
-                <input id="cfgCatchup" type="number" min="1" max="20" class="input" />
-                <p class="form-hint">一次更新多话或停机恢复时，按序最多连续推送最新 N 话防刷屏。</p>
+                <label class="form-label" for="cfgCatchup">单次连更最大自动补推话数（0 = 不限制）</label>
+                <input id="cfgCatchup" type="number" min="0" max="500" class="input" />
+                <p class="form-hint">默认 0 表示不限制（按阅读顺序补推全部新增话数）；填写正整数 N 时最多连续推送最新 N 话。</p>
               </div>
             </div>
 
@@ -292,9 +292,9 @@
               <option value="copymanga">拷贝漫画</option>
               <option value="komiic">Komiic</option>
             </select>
-            <button id="btnSearchCandidates" type="button" class="btn btn-secondary">🔍 预检索</button>
+            <button id="btnSearchCandidates" type="button" class="btn btn-secondary">🔍 搜索前5项</button>
           </div>
-          <p class="form-hint">可直接提交按最高匹配度自动绑定，也可点击「预检索」从候选列表中精确点选。</p>
+          <p class="form-hint">输入漫画名搜索后将展示最靠前的 5 个候选条目，请点选具体条目确认订阅。</p>
           <div id="candidateListBox" class="candidate-list hidden"></div>
         </div>
 

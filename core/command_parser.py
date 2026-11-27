@@ -315,3 +315,88 @@ def parse_sub_add_command(raw_args: str) -> ParsedSubAddCommand:
         explicit_manga_id=explicit_id,
         push_mode_override=push_mode_override,
     )
+
+
+def parse_manga_command_flexible(raw_args: str) -> ParsedMangaCommand:
+    """解析 `manga` 指令：同时兼容 `<漫画名> <第几话>` 与仅输入 `<漫画名>` 两种用法。"""
+    try:
+        return parse_manga_command(raw_args)
+    except CommandUsageError as exc:
+        if str(exc) != USAGE_TEXT:
+            raise
+
+    text = (raw_args or "").strip()
+    if not text:
+        raise CommandUsageError(USAGE_TEXT)
+
+    forced_source: SourceId | None = None
+
+    def _consume_source(match: re.Match[str]) -> str:
+        nonlocal forced_source
+        raw_src = match.group(1).strip()
+        resolved = SourceId.from_alias(raw_src)
+        if resolved is None:
+            raise CommandUsageError(
+                f"未知的漫画源「{raw_src}」，可选值：再漫画 (zmh)、拷贝漫画 (copy)、komiic。"
+            )
+        forced_source = resolved
+        return " "
+
+    cleaned = _strip_outer_quotes(_SOURCE_OPT_RE.sub(_consume_source, text).strip())
+    if not cleaned:
+        raise CommandUsageError(USAGE_TEXT)
+
+    explicit_id: str | None = None
+    id_match = _EXPLICIT_ID_RE.match(cleaned)
+    if id_match:
+        prefix_src = SourceId.from_alias(id_match.group(1))
+        if prefix_src is not None:
+            forced_source = prefix_src
+            explicit_id = id_match.group(2)
+
+    return ParsedMangaCommand(
+        manga_query=cleaned,
+        chapter_spec="",
+        forced_source=forced_source,
+        explicit_manga_id=explicit_id,
+    )
+
+
+_CANCEL_REPLY_TOKENS = {"0", "取消", "算了", "退出", "放弃", "q", "quit", "cancel", "exit"}
+_SELECT_REPLY_RE = re.compile(
+    r"^[/!！#＃]?(?:选|选择|第)?\s*(\d+)\s*(?:个|项|号|条|[.、])?(?:\s+(.+))?$"
+)
+_NEW_COMMAND_RE = re.compile(
+    r"^[\s/!！.。~～]*(?:manga(?:_sub|_unsub|_subs|_sub_state|_sub_test|_sub_check)?|漫画订阅|订阅漫画|取消漫画订阅|退订漫画|漫画订阅列表|我的漫画订阅|漫画订阅状态|测试漫画订阅|检查漫画更新)(?:\s+|$)",
+    re.IGNORECASE,
+)
+
+
+def parse_candidate_selection_reply(
+    raw_text: str,
+    max_index: int,
+) -> tuple[str, int | None, str]:
+    """解析用户在候选列表后的回复文本，返回 `(动作类型, 0基下标, 附加话数)`。
+
+    动作类型：`"select"` | `"cancel"` | `"out_of_range"` | `"new_command"` | `"ignore"`
+    """
+    s = (raw_text or "").strip()
+    if not s:
+        return ("ignore", None, "")
+
+    norm_cancel = s.lstrip("/!！#＃").strip().lower()
+    if norm_cancel in _CANCEL_REPLY_TOKENS:
+        return ("cancel", None, "")
+
+    if _NEW_COMMAND_RE.match(s):
+        return ("new_command", None, "")
+
+    m = _SELECT_REPLY_RE.match(s)
+    if not m:
+        return ("ignore", None, "")
+
+    idx = int(m.group(1))
+    extra_spec = (m.group(2) or "").strip()
+    if 1 <= idx <= max_index:
+        return ("select", idx - 1, extra_spec)
+    return ("out_of_range", None, "")

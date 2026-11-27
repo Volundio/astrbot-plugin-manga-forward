@@ -822,13 +822,13 @@ def find_new_chapters_since(
     last_part_number: int | None = None,
     last_sub_order: int = 0,
     seen_chapter_ids: set[str] | list[str] | tuple[str, ...] = (),
-    max_catchup: int = 3,
+    max_catchup: int = 0,
 ) -> list[ChapterInfo]:
-    """检测相较于订阅基准水位的严格新增章节（按阅读升序返回，最多截取最新 `max_catchup` 话）。"""
+    """检测相较于订阅基准水位的严格新增章节（按阅读升序返回；`max_catchup <= 0` 表示不限制补推话数）。"""
     if not chapters:
         return []
 
-    limit = max(1, int(max_catchup))
+    limit = int(max_catchup)
     non_trial = [c for c in chapters if not _effective_meta(c)[2]]
     if not non_trial:
         return []
@@ -882,7 +882,7 @@ def find_new_chapters_since(
         else:
             new_items = list(canonical)
 
-        return new_items[-limit:]
+        return new_items[-limit:] if limit > 0 else new_items
 
     ordered_fallback = sorted(
         pool,
@@ -901,4 +901,4 @@ def find_new_chapters_since(
             candidates = []
     else:
         candidates = list(ordered_fallback)
-    return candidates[-limit:]
+    return candidates[-limit:] if limit > 0 else candidates

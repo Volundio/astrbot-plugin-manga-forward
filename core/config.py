@@ -88,7 +88,7 @@ class SubscriptionConfig:
     push_mode: str = "full_chapter"
     send_update_notice: bool = True
     group_admin_only: bool = True
-    max_catchup_chapters: int = 3
+    max_catchup_chapters: int = 0
 
 
 @dataclass(slots=True)
@@ -243,7 +243,7 @@ class PluginConfig:
             push_mode=push_mode_val,
             send_update_notice=bool(sub_raw.get("send_update_notice", True)),
             group_admin_only=bool(sub_raw.get("group_admin_only", True)),
-            max_catchup_chapters=_clamp_int(sub_raw.get("max_catchup_chapters"), 3, 1, 20),
+            max_catchup_chapters=_clamp_int(sub_raw.get("max_catchup_chapters"), 0, 0, 500),
         )
 
         net_raw = _as_dict(cfg.get("network"))

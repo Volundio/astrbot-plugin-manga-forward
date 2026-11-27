@@ -843,10 +843,15 @@ async def test_batch_multi_chapter_streaming_send_and_mid_batch_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """验证批量多话流式逐话发送：首条带〔批量 k/N〕标识、上一话目录在下一话下载前已清空、中途单话异常自动跨源回退。"""
+    from astrbot.core.utils.session_waiter import SessionWaiter
+
     import main as main_mod
+    from main import build_picker_session_key
+
+    orig_sleep = asyncio.sleep
 
     async def _fast_sleep(_: float) -> None:
-        return None
+        await orig_sleep(0)
 
     monkeypatch.setattr(main_mod, "_resolve_plugin_data_dir", lambda: tmp_path)
     monkeypatch.setattr(main_mod.asyncio, "sleep", _fast_sleep)
@@ -887,7 +892,19 @@ async def test_batch_multi_chapter_streaming_send_and_mid_batch_fallback(
     await plugin.initialize()
     try:
         ev = _DummyEvent("aiocqhttp", "/manga 电锯人 1-3话")
-        replies = [r async for r in plugin.cmd_manga(ev)]  # type: ignore[arg-type]
+        gen = plugin.cmd_manga(ev)  # type: ignore[arg-type]
+        menu_msg = await anext(gen)
+        assert "1. 《电锯人》 [再漫画]" in menu_msg
+
+        async def _consume_remaining() -> list[str]:
+            return [r async for r in gen]
+
+        rest_task = asyncio.create_task(_consume_remaining())
+        await orig_sleep(0.01)
+        reply_ev = _DummyEvent("aiocqhttp", "1")
+        await SessionWaiter.trigger(build_picker_session_key(ev), reply_ev)  # type: ignore[arg-type]
+        replies = await rest_task
+
         assert replies == []
         # 连续发出 3 条合并转发（第1话走再漫画、第2话自动回退拷贝漫画补偿、第3话继续走再漫画）
         assert len(ev.sent_chains) == 3

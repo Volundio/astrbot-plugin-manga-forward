@@ -171,7 +171,7 @@
     // 同步设置表单
     document.getElementById("cfgEnabled").checked = Boolean(cfg.enabled);
     document.getElementById("cfgInterval").value = cfg.check_interval_min ?? 30;
-    document.getElementById("cfgCatchup").value = cfg.max_catchup_chapters ?? 3;
+    document.getElementById("cfgCatchup").value = cfg.max_catchup_chapters ?? 0;
     document.getElementById("cfgPushMode").value = cfg.push_mode || "full_chapter";
     document.getElementById("cfgNotice").checked = Boolean(cfg.send_update_notice);
     document.getElementById("cfgAdminOnly").checked = Boolean(cfg.group_admin_only);
@@ -457,7 +457,7 @@
         const authors = c.authors && c.authors.length ? ` · ${escapeHtml(c.authors.join("/"))}` : "";
         return `<div class="candidate-item ${isSel ? "selected" : ""}" data-cand-idx="${idx}">
           <div>
-            <strong>《${escapeHtml(c.title)}》</strong>
+            <strong>${idx + 1}. 《${escapeHtml(c.title)}》</strong>
             <div class="sub-meta">${sourceTagHtml(c.source, c.source_name)}${authors}</div>
           </div>
           <span class="badge ${isSel ? "badge-ok" : "badge-paused"}">${isSel ? "已选定" : "点击选择"}</span>
@@ -525,32 +525,41 @@
 
     document.getElementById("addMangaQuery").addEventListener("input", () => {
       state.pickedCandidate = null;
+      state.candidates = [];
+      renderCandidates();
     });
 
-    document.getElementById("btnSearchCandidates").addEventListener("click", async (ev) => {
+    async function fetchAndShowTop5Candidates() {
       const query = document.getElementById("addMangaQuery").value.trim();
       const source = document.getElementById("addSourceSelect").value;
       if (!query) {
         showToast("请先输入漫画名称", "error");
-        return;
+        return false;
       }
-      const btn = ev.currentTarget;
+      const btn = document.getElementById("btnSearchCandidates");
       btn.disabled = true;
       btn.textContent = "检索中…";
       try {
         const res = await apiPost("subscriptions/search", { query, source });
-        state.candidates = res.items || [];
+        state.candidates = (res.items || []).slice(0, 5);
         state.pickedCandidate = state.candidates[0] || null;
         renderCandidates();
         if (!state.candidates.length) {
           showToast("未检索到匹配词条，请检查名称或切换漫画源", "error");
+          return false;
         }
+        return true;
       } catch (err) {
         showToast(err.message || "检索失败", "error");
+        return false;
       } finally {
         btn.disabled = false;
-        btn.textContent = "🔍 预检索";
+        btn.textContent = "🔍 搜索前5项";
       }
+    }
+
+    document.getElementById("btnSearchCandidates").addEventListener("click", () => {
+      fetchAndShowTop5Candidates();
     });
 
     document.getElementById("candidateListBox").addEventListener("click", (ev) => {
@@ -560,24 +569,30 @@
       const picked = state.candidates[idx];
       if (!picked) return;
       state.pickedCandidate = picked;
-      document.getElementById("addMangaQuery").value = picked.title;
-      document.getElementById("addSourceSelect").value = picked.source;
       renderCandidates();
     });
 
-    // 提交新增订阅
+    // 提交新增订阅（若尚未选择具体候选条目，先列出前 5 个结果供用户确认具体条目）
     document.getElementById("addSubForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      if (!state.pickedCandidate) {
+        const ok = await fetchAndShowTop5Candidates();
+        if (ok) {
+          showToast(`已列出最靠前的 ${state.candidates.length} 个候选条目，请确认选定条目后再次点击「确认添加订阅」`);
+        }
+        return;
+      }
+
       const btn = document.getElementById("btnSubmitAdd");
-      const query = document.getElementById("addMangaQuery").value.trim();
-      const source = document.getElementById("addSourceSelect").value;
+      const query = state.pickedCandidate.title || document.getElementById("addMangaQuery").value.trim();
       const pushMode = document.getElementById("addPushMode").value;
       let sessionLabel = document.getElementById("addSessionLabel").value.trim();
 
       const payload = {
         query,
-        source: state.pickedCandidate ? state.pickedCandidate.source : source,
-        manga_id: state.pickedCandidate ? state.pickedCandidate.manga_id : "",
+        source: state.pickedCandidate.source,
+        manga_id: state.pickedCandidate.manga_id,
+        pinned_source: document.getElementById("addSourceSelect").value !== "auto",
         push_mode_override: pushMode,
       };
 
@@ -817,12 +832,13 @@
     document.getElementById("settingsForm").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const btn = document.getElementById("btnSaveSettings");
+      const rawCatchup = document.getElementById("cfgCatchup").value.trim();
       btn.disabled = true;
       try {
         await apiPost("settings/save", {
           enabled: document.getElementById("cfgEnabled").checked,
           check_interval_min: Number(document.getElementById("cfgInterval").value || 30),
-          max_catchup_chapters: Number(document.getElementById("cfgCatchup").value || 3),
+          max_catchup_chapters: rawCatchup === "" ? 0 : Math.max(0, Number(rawCatchup)),
           push_mode: document.getElementById("cfgPushMode").value,
           send_update_notice: document.getElementById("cfgNotice").checked,
           group_admin_only: document.getElementById("cfgAdminOnly").checked,

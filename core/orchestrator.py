@@ -36,7 +36,7 @@ from .models import (
 )
 from .sources import BaseMangaSource, CopymangaSource, KomiicSource, ZaimanhuaSource
 from .sources.zmh_shadow_index import ZmhShadowSearchClient
-from .text_utils import format_chapter_num
+from .text_utils import format_chapter_num, normalize_for_match, to_simplified
 
 MIN_ACCEPT_MATCH_SCORE = 0.52
 
@@ -320,16 +320,27 @@ class MangaForwardOrchestrator:
         temp_scope: TempScope,
         *,
         umo: str | None = None,
+        preferred_candidate: MangaCandidate | None = None,
     ) -> AsyncIterator[tuple[int, int, ResolvedChapterBundle]]:
         """支持单话与批量多话的流式逐话解析生成器：每完成一话立即投递并释放本地文件，零内存/磁盘堆积。"""
         cfg = self.current_config()
         self._sync_runtime_limits(cfg)
         secrets = self._collect_secrets(cfg)
         probe_target = parse_chapter_target(cmd.chapter_spec)
-        sources_order = cfg.enabled_sources_in_order(cmd.forced_source)
+        base_order = cfg.enabled_sources_in_order(cmd.forced_source)
+        if preferred_candidate is not None:
+            sources_order = [preferred_candidate.source] + [
+                s for s in base_order if s != preferred_candidate.source
+            ]
+        else:
+            sources_order = base_order
 
         if not sources_order:
             raise AllSourcesFailedError([])
+
+        effective_query = (
+            preferred_candidate.title if preferred_candidate is not None else cmd.manga_query
+        )
 
         async with self._task_limiter:
             attempts: list[tuple[SourceId, str]] = []
@@ -342,10 +353,12 @@ class MangaForwardOrchestrator:
             for src_id in sources_order:
                 source = self._sources[src_id]
                 try:
-                    if cmd.explicit_manga_id and cmd.forced_source == source.source_id:
+                    if preferred_candidate is not None and src_id == preferred_candidate.source:
+                        candidates = [preferred_candidate]
+                    elif cmd.explicit_manga_id and cmd.forced_source == source.source_id:
                         candidates = [await source.get_manga_by_id(cmd.explicit_manga_id)]
                     else:
-                        raw_cands = await source.search_manga(cmd.manga_query)
+                        raw_cands = await source.search_manga(effective_query)
                         candidates = [
                             c for c in raw_cands if c.match_score >= MIN_ACCEPT_MATCH_SCORE
                         ]
@@ -354,7 +367,7 @@ class MangaForwardOrchestrator:
                                 f"（最接近词条：《{raw_cands[0].title}》）" if raw_cands else ""
                             )
                             raise MangaNotFoundError(
-                                f"未找到匹配的漫画「{cmd.manga_query}」{top_hint}"
+                                f"未找到匹配的漫画「{effective_query}」{top_hint}"
                             )
 
                     max_try = 3 if probe_target.part_number is not None else 2
@@ -475,7 +488,7 @@ class MangaForwardOrchestrator:
                         fb_tag = f"{fb_sid.value}_ch{c_idx}"
                         try:
                             fb_cmd = ParsedMangaCommand(
-                                manga_query=cmd.manga_query,
+                                manga_query=effective_query,
                                 chapter_spec=sub_spec,
                             )
                             bundle_k = await self._try_single_source(
@@ -565,6 +578,84 @@ class MangaForwardOrchestrator:
         assert last_err is not None
         raise last_err
 
+    async def search_top_manga_options(
+        self,
+        query: str,
+        *,
+        forced_source: SourceId | None = None,
+        limit: int = 5,
+    ) -> list[MangaCandidate]:
+        """按漫画名并发检索各已启用源，综合匹配度与源优先级返回最靠前的前 `limit`（默认 5）个候选条目。
+
+        排序与去重策略：
+        1. 第一轮优先纳入不同作品名（简体归一化去重）中匹配分最高、源优先级靠前的条目，避免同一作品占满全部 5 个名额；
+        2. 若不同作品不足 `limit` 个，再用其余高分多源同作品条目补齐至最多 `limit` 个，方便用户按需选择特定源。
+        """
+        cfg = self.current_config()
+        self._sync_runtime_limits(cfg)
+        clean_q = (query or "").strip()
+        max_out = max(1, int(limit))
+        sources_order = cfg.enabled_sources_in_order(forced_source)
+        if not clean_q or not sources_order:
+            return []
+
+        secrets = self._collect_secrets(cfg)
+        prio_rank = {sid: idx for idx, sid in enumerate(sources_order)}
+
+        async def _query_one(sid: SourceId) -> list[MangaCandidate]:
+            try:
+                return await self._sources[sid].search_manga(clean_q)
+            except Exception as exc:
+                logger.debug(
+                    f"[{sid.display_name}] 候选条目检索跳过：{redact_secrets(str(exc), secrets)}"
+                )
+                return []
+
+        per_source_lists = await asyncio.gather(*(_query_one(sid) for sid in sources_order))
+        all_raw: list[MangaCandidate] = [c for sub in per_source_lists for c in sub]
+        if not all_raw:
+            return []
+
+        qualified = [c for c in all_raw if c.match_score >= 0.28]
+        pool = qualified if qualified else all_raw
+        pool.sort(
+            key=lambda c: (
+                -round(c.match_score, 3),
+                prio_rank.get(c.source, 99),
+            )
+        )
+
+        selected: list[MangaCandidate] = []
+        seen_keys: set[tuple[SourceId, str]] = set()
+        seen_titles: set[str] = set()
+
+        # Pass 1: 优先展示不重名的前 N 个独立作品条目
+        for cand in pool:
+            ukey = (cand.source, cand.manga_id)
+            if ukey in seen_keys:
+                continue
+            norm_t = normalize_for_match(to_simplified(cand.title))
+            if norm_t and norm_t in seen_titles:
+                continue
+            seen_keys.add(ukey)
+            if norm_t:
+                seen_titles.add(norm_t)
+            selected.append(cand)
+            if len(selected) >= max_out:
+                return selected
+
+        # Pass 2: 若独立作品数不足 limit，用剩余高匹配度的不同漫画源条目补齐至 limit
+        for cand in pool:
+            ukey = (cand.source, cand.manga_id)
+            if ukey in seen_keys:
+                continue
+            seen_keys.add(ukey)
+            selected.append(cand)
+            if len(selected) >= max_out:
+                break
+
+        return selected
+
     async def search_subscription_candidates(
         self,
         query: str,
@@ -572,26 +663,12 @@ class MangaForwardOrchestrator:
         forced_source: SourceId | None = None,
         max_per_source: int = 5,
     ) -> list[MangaCandidate]:
-        """跨已启用漫画源检索候选漫画列表（供 WebUI 新增订阅弹窗预览选择）。"""
-        cfg = self.current_config()
-        self._sync_runtime_limits(cfg)
-        clean_q = (query or "").strip()
-        if not clean_q:
-            return []
-
-        results: list[MangaCandidate] = []
-        for src_id in cfg.enabled_sources_in_order(forced_source):
-            source = self._sources[src_id]
-            try:
-                raw_cands = await source.search_manga(clean_q)
-                accepted = [c for c in raw_cands if c.match_score >= 0.35][:max_per_source]
-                results.extend(accepted)
-            except Exception as exc:
-                secrets = self._collect_secrets(cfg)
-                logger.debug(
-                    f"[{src_id.display_name}] 订阅候选检索跳过：{redact_secrets(str(exc), secrets)}"
-                )
-        return results
+        """跨已启用漫画源检索最靠前的候选漫画列表（默认前 5 个）。"""
+        return await self.search_top_manga_options(
+            query,
+            forced_source=forced_source,
+            limit=max_per_source,
+        )
 
     async def resolve_manga_for_subscription(
         self,
@@ -599,27 +676,37 @@ class MangaForwardOrchestrator:
         *,
         forced_source: SourceId | None = None,
         explicit_manga_id: str | None = None,
+        preferred_candidate: MangaCandidate | None = None,
     ) -> tuple[SourceId, MangaCandidate, list[ChapterInfo], ChapterInfo | None]:
-        """按源优先级解析目标订阅漫画并拉取当前章节列表与基准最新话水位。"""
+        """按源优先级（或用户选定的候选条目）解析目标订阅漫画并拉取当前章节列表与基准最新话水位。"""
         cfg = self.current_config()
         self._sync_runtime_limits(cfg)
         secrets = self._collect_secrets(cfg)
-        sources_order = cfg.enabled_sources_in_order(forced_source)
+        base_order = cfg.enabled_sources_in_order(forced_source)
+        if preferred_candidate is not None:
+            sources_order = [preferred_candidate.source] + [
+                s for s in base_order if s != preferred_candidate.source
+            ]
+        else:
+            sources_order = base_order
         if not sources_order:
             raise AllSourcesFailedError([])
 
+        effective_query = preferred_candidate.title if preferred_candidate is not None else query
         attempts: list[tuple[SourceId, str]] = []
         for src_id in sources_order:
             source = self._sources[src_id]
             try:
-                if explicit_manga_id and forced_source == src_id:
+                if preferred_candidate is not None and src_id == preferred_candidate.source:
+                    candidates = [preferred_candidate]
+                elif explicit_manga_id and forced_source == src_id:
                     candidates = [await source.get_manga_by_id(explicit_manga_id)]
                 else:
-                    raw_cands = await source.search_manga(query)
+                    raw_cands = await source.search_manga(effective_query)
                     candidates = [c for c in raw_cands if c.match_score >= MIN_ACCEPT_MATCH_SCORE]
                     if not candidates:
                         top_hint = f"（最接近词条：《{raw_cands[0].title}》）" if raw_cands else ""
-                        raise MangaNotFoundError(f"未找到匹配的漫画「{query}」{top_hint}")
+                        raise MangaNotFoundError(f"未找到匹配的漫画「{effective_query}」{top_hint}")
 
                 last_err: Exception | None = None
                 for cand in candidates[:2]:

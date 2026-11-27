@@ -120,6 +120,8 @@ class SubscriptionService:
         query: str,
         forced_source: SourceId | None = None,
         explicit_manga_id: str | None = None,
+        preferred_candidate: MangaCandidate | None = None,
+        pinned_source: bool | None = None,
         push_mode_override: str = "inherit",
         bot_self_id: str = "",
         created_by: str = "",
@@ -129,6 +131,7 @@ class SubscriptionService:
             query,
             forced_source=forced_source,
             explicit_manga_id=explicit_manga_id,
+            preferred_candidate=preferred_candidate,
         )
         ch_id, ch_title, ch_num, ch_part, ch_sub = extract_chapter_watermark(latest)
         recent_ids = [c.chapter_id for c in chapters[-40:] if c.chapter_id]
@@ -136,6 +139,7 @@ class SubscriptionService:
             recent_ids.append(ch_id)
 
         now = int(time.time())
+        is_pinned = pinned_source if pinned_source is not None else (forced_source is not None)
         entry = SubscriptionEntry(
             sub_id=0,
             umo=umo,
@@ -144,7 +148,7 @@ class SubscriptionService:
             manga_query=query,
             manga_title=cand.title,
             source=src_id.value,
-            pinned_source=forced_source is not None,
+            pinned_source=is_pinned,
             manga_id=cand.manga_id,
             manga_url=cand.url,
             cover_url=cand.cover_url,
@@ -616,7 +620,7 @@ class SubscriptionService:
                     grouped.setdefault((item.source, item.manga_id), []).append(item)
 
                 summary.checked_mangas = len(grouped)
-                max_catchup = max(1, cfg.subscription.max_catchup_chapters)
+                max_catchup = max(0, cfg.subscription.max_catchup_chapters)
 
                 for g_idx, ((src_str, _manga_id), group_entries) in enumerate(grouped.items()):
                     if g_idx > 0 and trigger == "auto":
