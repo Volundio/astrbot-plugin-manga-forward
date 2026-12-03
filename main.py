@@ -122,6 +122,39 @@ def build_picker_session_key(event: AstrMessageEvent) -> str:
     return f"{PLUGIN_NAME}:pick:{umo}:{sender_id}"
 
 
+def _clone_clean_event(event: AstrMessageEvent) -> AstrMessageEvent:
+    """浅拷贝事件并重置单轮管线执行状态，供 `new_command` 重新入队独立分发。"""
+    cloned = copy.copy(event)
+    if hasattr(cloned, "_execution_active"):
+        with contextlib.suppress(Exception):
+            cloned._execution_active = False
+    if hasattr(cloned, "_force_stopped"):
+        with contextlib.suppress(Exception):
+            cloned._force_stopped = False
+    if hasattr(cloned, "_result"):
+        with contextlib.suppress(Exception):
+            cloned._result = None
+    if hasattr(cloned, "_has_send_oper"):
+        with contextlib.suppress(Exception):
+            cloned._has_send_oper = False
+    if hasattr(cloned, "_extras"):
+        with contextlib.suppress(Exception):
+            cloned._extras = {}
+    if hasattr(cloned, "_temporary_local_files"):
+        with contextlib.suppress(Exception):
+            cloned._temporary_local_files = []
+    return cloned
+
+
+def _wake_controller_timer(waiter: SessionWaiter) -> None:
+    """唤醒 `SessionController._holding` 内部事件，避免已结束会话遗留 60s 悬挂定时器。"""
+    ctrl = waiter.session_controller if hasattr(waiter, "session_controller") else None
+    cur_ev = ctrl.current_event if (ctrl is not None and hasattr(ctrl, "current_event")) else None
+    if cur_ev is not None and hasattr(cur_ev, "set") and not cur_ev.is_set():
+        with contextlib.suppress(Exception):
+            cur_ev.set()
+
+
 class _SenderSelectionFilter(SessionFilter):
     """仅匹配发起点播/订阅指令的同一会话、同一发送者的后续回复消息。"""
 
@@ -207,8 +240,15 @@ class MangaForwardPlugin(Star):
         self._gc_task: asyncio.Task[None] | None = None
         self._sub_poll_task: asyncio.Task[None] | None = None
         self._active_waiters: set[SessionWaiter] = set()
+        self._aborted_waiters: set[SessionWaiter] = set()
         self._stop_event = asyncio.Event()
         self._terminated = False
+
+    def _abort_waiter(self, waiter: SessionWaiter) -> None:
+        self._aborted_waiters.add(waiter)
+        _wake_controller_timer(waiter)
+        with contextlib.suppress(Exception):
+            waiter._cleanup()
 
     async def _wait_or_stop(self, timeout_sec: float) -> bool:
         """可被 `terminate()` 毫秒级即时唤醒的等待辅助方法（免疫外部 sleep mock 零让出死循环）。"""
@@ -253,7 +293,8 @@ class MangaForwardPlugin(Star):
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.debug(f"漫画缓存与临时目录巡检单轮异常：{exc}")
+                    safe_exc = redact_secrets(str(exc), self._safe_secrets_list())
+                    logger.debug(f"漫画缓存与临时目录巡检单轮异常：{safe_exc}")
         except asyncio.CancelledError:
             return
 
@@ -285,7 +326,8 @@ class MangaForwardPlugin(Star):
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.warning(f"漫画订阅后台定时巡检异常：{exc}")
+                    safe_exc = redact_secrets(str(exc), self._safe_secrets_list())
+                    logger.warning(f"漫画订阅后台定时巡检异常：{safe_exc}")
 
                 if await self._wait_or_stop(SUB_SCHEDULER_TICK_SEC):
                     return
@@ -297,8 +339,7 @@ class MangaForwardPlugin(Star):
         self._terminated = True
         self._stop_event.set()
         for waiter in list(self._active_waiters):
-            with contextlib.suppress(Exception):
-                waiter._cleanup()
+            self._abort_waiter(waiter)
         self._active_waiters.clear()
         for task in (self._gc_task, self._sub_poll_task):
             if task is not None and not task.done():
@@ -323,11 +364,15 @@ class MangaForwardPlugin(Star):
         chapter_spec: str = "",
     ) -> tuple[str, MangaCandidate | None, str]:
         """挂起等待用户回复序号选择具体条目（支持触发「显示更多」将三站点各 10 条结果合并转发）。"""
+        if self._terminated:
+            return "superseded", None, ""
+
         session_key = build_picker_session_key(event)
-        existing = USER_SESSIONS.get(session_key)
-        if existing is not None:
-            with contextlib.suppress(Exception):
-                existing._cleanup()
+        while (existing := USER_SESSIONS.get(session_key)) is not None:
+            self._abort_waiter(existing)
+            await asyncio.sleep(0)
+            if self._terminated:
+                return "superseded", None, ""
 
         s_filter = _SenderSelectionFilter(session_key)
         FILTERS.append(s_filter)
@@ -360,23 +405,31 @@ class MangaForwardPlugin(Star):
             if action == "more":
                 if parsed_extra:
                     extra_spec = parsed_extra
-                per_source = await self._orchestrator.search_per_source_options(
-                    query,
-                    forced_source=forced_source,
-                    per_source_limit=EXPANDED_PER_SOURCE_LIMIT,
-                )
-                target_ev = reply_event if hasattr(reply_event, "send") else event
-                expanded_flat = await send_expanded_search_forward(
-                    target_ev,
-                    query,
-                    per_source,
-                    is_subscription=is_subscription,
-                    chapter_spec=extra_spec or chapter_spec,
-                    timeout_sec=CANDIDATE_SELECT_TIMEOUT_SEC,
-                )
-                if expanded_flat:
-                    current_options = expanded_flat
-                    can_expand = False
+                try:
+                    per_source = await self._orchestrator.search_per_source_options(
+                        query,
+                        forced_source=forced_source,
+                        per_source_limit=EXPANDED_PER_SOURCE_LIMIT,
+                    )
+                    target_ev = reply_event if hasattr(reply_event, "send") else event
+                    expanded_flat = await send_expanded_search_forward(
+                        target_ev,
+                        query,
+                        per_source,
+                        is_subscription=is_subscription,
+                        chapter_spec=extra_spec or chapter_spec,
+                        timeout_sec=CANDIDATE_SELECT_TIMEOUT_SEC,
+                    )
+                    if expanded_flat:
+                        current_options = expanded_flat
+                        can_expand = False
+                except Exception as exc:
+                    safe_err = redact_secrets(str(exc), self._safe_secrets_list())
+                    logger.warning(f"发送扩展候选列表失败：{safe_err}")
+                    await send_wait_tip(
+                        reply_event,
+                        f"⚠️ 加载更多候选失败：{safe_err}（仍可回复 1~{len(current_options)} 选择当前条目，或回复 0 取消）",
+                    )
                 controller.keep(timeout=CANDIDATE_SELECT_TIMEOUT_SEC, reset_timeout=True)
                 return
             if action == "cancel":
@@ -388,7 +441,7 @@ class MangaForwardPlugin(Star):
                 get_q = getattr(self.context, "get_event_queue", None)
                 if callable(get_q):
                     with contextlib.suppress(Exception):
-                        get_q().put_nowait(copy.copy(reply_event))
+                        get_q().put_nowait(_clone_clean_event(reply_event))
                 controller.stop()
                 return
 
@@ -418,8 +471,19 @@ class MangaForwardPlugin(Star):
             outcome_status = "timeout"
         finally:
             self._active_waiters.discard(waiter)
+            was_aborted = waiter in self._aborted_waiters
+            self._aborted_waiters.discard(waiter)
+            _wake_controller_timer(waiter)
 
+        if self._terminated or was_aborted:
+            return "superseded", None, ""
         return outcome_status, chosen_cand, extra_spec
+
+    def _safe_secrets_list(self) -> list[str]:
+        try:
+            return self._secrets_list()
+        except Exception:
+            return []
 
     def _secrets_list(self) -> list[str]:
         cfg = self._orchestrator.current_config()
@@ -527,21 +591,24 @@ class MangaForwardPlugin(Star):
         umo = getattr(event, "unified_msg_origin", None)
         sent_chapters = 0
         try:
-            async for chap_idx, chap_total, bundle in self._orchestrator.iter_resolved_chapters(
-                parsed_cmd,
-                temp_scope,
-                umo=str(umo) if umo else None,
-                preferred_candidate=preferred_cand,
-            ):
-                await send_chapter_forward_batches(
-                    event,
-                    bundle,
-                    cfg.delivery,
-                    batch_progress=(chap_idx, chap_total),
+            async with contextlib.aclosing(
+                self._orchestrator.iter_resolved_chapters(
+                    parsed_cmd,
+                    temp_scope,
+                    umo=str(umo) if umo else None,
+                    preferred_candidate=preferred_cand,
                 )
-                sent_chapters += 1
-                if chap_idx < chap_total:
-                    await asyncio.sleep(1.2)
+            ) as chap_stream:
+                async for chap_idx, chap_total, bundle in chap_stream:
+                    await send_chapter_forward_batches(
+                        event,
+                        bundle,
+                        cfg.delivery,
+                        batch_progress=(chap_idx, chap_total),
+                    )
+                    sent_chapters += 1
+                    if chap_idx < chap_total:
+                        await asyncio.sleep(1.2)
         except MangaForwardError as exc:
             safe_msg = redact_secrets(str(exc), secrets)
             prefix = (
@@ -779,6 +846,7 @@ class MangaForwardPlugin(Star):
             return
 
         umo, _, _ = extract_session_metadata(event)
+        secrets = self._secrets_list()
         try:
             updated = await self._sub_service.set_subscription_enabled(
                 sub_id,
@@ -788,7 +856,11 @@ class MangaForwardPlugin(Star):
             word = "已恢复启用" if updated.enabled else "已暂停"
             yield event.plain_result(f"✅ 订阅 #{updated.sub_id}《{updated.manga_title}》{word}。")
         except MangaForwardError as exc:
-            yield event.plain_result(f"❌ {exc}")
+            yield event.plain_result(f"❌ {redact_secrets(str(exc), secrets)}")
+        except Exception as exc:
+            safe_err = redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
+            logger.exception(f"修改漫画订阅状态异常：{safe_err}")
+            yield event.plain_result(f"❌ 修改订阅状态发生异常：{safe_err}")
 
     @filter.command("manga_sub_test", alias={"测试漫画订阅"})
     @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
@@ -860,6 +932,7 @@ class MangaForwardPlugin(Star):
             yield event.plain_result(f"📭 当前会话没有启用中的漫画订阅。\n\n{SUB_USAGE_TEXT}")
             return
 
+        secrets = self._secrets_list()
         wait_msg_id: int | None = None
         if cfg.delivery.send_wait_tip:
             wait_msg_id = await send_wait_tip(
@@ -873,9 +946,14 @@ class MangaForwardPlugin(Star):
                     f"✅ 已完成检查（共 {summary.checked_mangas} 部漫画），暂无新章节更新。"
                 )
             elif summary.errors:
-                yield event.plain_result(
-                    "⚠️ 部分漫画检查出现异常：\n" + "\n".join(summary.errors[:3])
-                )
+                safe_errs = [redact_secrets(str(e), secrets) for e in summary.errors[:3]]
+                yield event.plain_result("⚠️ 部分漫画检查出现异常：\n" + "\n".join(safe_errs))
+        except MangaForwardError as exc:
+            yield event.plain_result(f"❌ {redact_secrets(str(exc), secrets)}")
+        except Exception as exc:
+            safe_err = redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
+            logger.exception(f"手动检查漫画订阅异常：{safe_err}")
+            yield event.plain_result(f"❌ 检查漫画更新发生异常：{safe_err}")
         finally:
             if wait_msg_id is not None and cfg.delivery.recall_wait_tip:
                 await recall_wait_tip(event, wait_msg_id)

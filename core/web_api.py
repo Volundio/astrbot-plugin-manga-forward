@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - 兼容低版本环境导入
 
 
 from .config import _clamp_int, redact_secrets
-from .models import MangaForwardError, SourceId
+from .models import MangaCandidate, MangaForwardError, SourceId
 from .onebot_sender import discover_onebot_targets, normalize_onebot_umo
 from .orchestrator import MangaForwardOrchestrator
 from .subscription_service import SubscriptionService
@@ -31,6 +31,74 @@ from .subscription_service import SubscriptionService
 
 def _ok(data: Any = None, message: str = "ok") -> Any:
     return json_response({"status": "ok", "message": message, "data": {} if data is None else data})
+
+
+def _parse_pos_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        clean = val.strip()
+        if not clean:
+            return None
+        try:
+            parsed = int(clean)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _parse_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "y", "on"):
+            return True
+        if low in ("false", "0", "no", "n", "off"):
+            return False
+    return None
+
+
+def _resolve_optional_source(raw_val: Any) -> tuple[SourceId | None, str | None]:
+    if raw_val is None:
+        return None, None
+    if isinstance(raw_val, bool) or not isinstance(raw_val, str):
+        return None, "漫画源参数格式不合法"
+    raw_src = raw_val.strip()
+    if not raw_src or raw_src.lower() in ("auto", "all"):
+        return None, None
+    sid = SourceId.from_alias(raw_src)
+    if sid is None:
+        return None, f"不支持的漫画源：{raw_src}"
+    return sid, None
+
+
+def _normalize_push_mode_override(
+    raw_val: Any,
+    *,
+    default_when_empty: str | None,
+) -> str | None:
+    if raw_val is None:
+        return default_when_empty
+    if isinstance(raw_val, bool) or not isinstance(raw_val, str):
+        return "__invalid__"
+    clean = raw_val.strip().lower()
+    if not clean:
+        return default_when_empty
+    alias_map = {
+        "inherit": "inherit",
+        "default": "inherit",
+        "full_chapter": "full_chapter",
+        "full": "full_chapter",
+        "text_only": "text_only",
+        "text": "text_only",
+    }
+    return alias_map.get(clean, "__invalid__")
 
 
 class SubscriptionWebApi:
@@ -65,6 +133,10 @@ class SubscriptionWebApi:
     def _err(self, message: str, *, status_code: int = 400) -> Any:
         safe = redact_secrets(message, self._secrets())
         return error_response(safe, status_code=status_code)
+
+    def _log_err(self, label: str, exc: BaseException) -> None:
+        safe = redact_secrets(f"{type(exc).__name__}: {exc}", self._secrets())
+        logger.error(f"{label}：{safe}")
 
     async def _read_json(self) -> dict[str, Any]:
         if request is None:
@@ -152,16 +224,21 @@ class SubscriptionWebApi:
             self._registered_routes.append((route, methods))
 
     def unregister_routes(self) -> None:
-        """插件卸载/停用时从 `registered_web_apis` 移除本插件端点，避免悬挂引用。"""
+        """插件卸载/停用时从 `registered_web_apis` 移除本实例注册的端点，避免悬挂引用或误删新实例路由。"""
         apis = getattr(self._context, "registered_web_apis", None)
         if not isinstance(apis, list) or not self._registered_routes:
             return
         prefix = f"/{self._plugin_name}/"
-        apis[:] = [
-            item
-            for item in apis
-            if not (isinstance(item, tuple) and len(item) >= 1 and str(item[0]).startswith(prefix))
-        ]
+
+        def _owned_by_self(item: Any) -> bool:
+            if not (isinstance(item, tuple) and len(item) >= 2):
+                return False
+            if not str(item[0]).startswith(prefix):
+                return False
+            owner = getattr(item[1], "__self__", self)
+            return owner is self
+
+        apis[:] = [item for item in apis if not _owned_by_self(item)]
         self._registered_routes.clear()
 
     async def handle_overview(self) -> Any:
@@ -228,7 +305,7 @@ class SubscriptionWebApi:
                 }
             )
         except Exception as exc:
-            logger.exception("WebAPI overview 查询失败")
+            self._log_err("WebAPI overview 查询失败", exc)
             return self._err(str(exc), status_code=500)
 
     async def handle_targets(self) -> Any:
@@ -289,12 +366,9 @@ class SubscriptionWebApi:
         query = str(body.get("query") or "").strip()
         if not query:
             return self._err("请输入要搜索的漫画名称")
-        raw_src = str(body.get("source") or "").strip()
-        forced = (
-            SourceId.from_alias(raw_src)
-            if raw_src and raw_src.lower() not in ("auto", "all", "")
-            else None
-        )
+        forced, src_err = _resolve_optional_source(body.get("source"))
+        if src_err:
+            return self._err(src_err)
         try:
             cands = await self._orchestrator.search_top_manga_options(
                 query,
@@ -325,17 +399,32 @@ class SubscriptionWebApi:
         body = await self._read_json()
         query = str(body.get("query") or "").strip()
         explicit_id = str(body.get("manga_id") or "").strip() or None
-        if not query and not explicit_id:
+        raw_title = str(body.get("manga_title") or "").strip()
+        if not query and not explicit_id and not raw_title:
             return self._err("请输入要订阅的漫画名称")
 
-        raw_src = str(body.get("source") or "").strip()
-        forced = (
-            SourceId.from_alias(raw_src)
-            if raw_src and raw_src.lower() not in ("auto", "all", "")
-            else None
-        )
+        forced, src_err = _resolve_optional_source(body.get("source"))
+        if src_err:
+            return self._err(src_err)
         if explicit_id and forced is None:
             return self._err("指定漫画 ID 时请同时选择所属漫画源")
+
+        push_mode_override = _normalize_push_mode_override(
+            body.get("push_mode_override"),
+            default_when_empty="inherit",
+        )
+        if push_mode_override == "__invalid__":
+            return self._err("不支持的推送方式 push_mode_override")
+
+        pinned_opt: bool | None = None
+        if (
+            "pinned_source" in body
+            and body.get("pinned_source") is not None
+            and body.get("pinned_source") != ""
+        ):
+            pinned_opt = _parse_bool(body.get("pinned_source"))
+            if pinned_opt is None:
+                return self._err("pinned_source 参数格式不合法")
 
         try:
             umo, default_label = normalize_onebot_umo(
@@ -349,25 +438,47 @@ class SubscriptionWebApi:
             return self._err(str(exc))
 
         custom_label = str(body.get("session_label") or "").strip() or default_label
-        push_mode_override = str(body.get("push_mode_override") or "inherit").strip().lower()
         bot_self_id = str(body.get("bot_self_id") or "").strip()
         username = (
             str(getattr(request, "username", "") or "admin") if request is not None else "admin"
         )
 
-        pinned_opt = (
-            bool(body["pinned_source"]) if isinstance(body.get("pinned_source"), bool) else None
+        preferred_cand: MangaCandidate | None = None
+        if explicit_id and forced is not None and raw_title:
+            raw_authors = body.get("authors")
+            authors_list = (
+                [str(a).strip() for a in raw_authors if str(a).strip()]
+                if isinstance(raw_authors, list)
+                else []
+            )
+            raw_cover = str(body.get("cover_url") or "").strip()
+            raw_murl = str(body.get("manga_url") or "").strip()
+            if raw_murl and not raw_murl.lower().startswith(("http://", "https://")):
+                raw_murl = ""
+            preferred_cand = MangaCandidate(
+                source=forced,
+                manga_id=explicit_id,
+                title=raw_title,
+                authors=authors_list,
+                cover_url=raw_cover,
+                url=raw_murl,
+                match_score=1.0,
+            )
+
+        eff_forced = (
+            (forced if pinned_opt is not False else None) if preferred_cand is not None else forced
         )
 
         try:
             saved, created, total_chaps = await self._service.add_subscription(
                 umo=umo,
                 session_label=custom_label,
-                query=query or (explicit_id or ""),
-                forced_source=forced,
-                explicit_manga_id=explicit_id,
+                query=raw_title or query or (explicit_id or ""),
+                forced_source=eff_forced,
+                explicit_manga_id=None if preferred_cand is not None else explicit_id,
+                preferred_candidate=preferred_cand,
                 pinned_source=pinned_opt,
-                push_mode_override=push_mode_override,
+                push_mode_override=push_mode_override or "inherit",
                 bot_self_id=bot_self_id,
                 created_by=f"webui:{username}",
             )
@@ -381,30 +492,44 @@ class SubscriptionWebApi:
         except MangaForwardError as exc:
             return self._err(str(exc))
         except Exception as exc:
-            logger.exception("WebAPI 新增订阅失败")
+            self._log_err("WebAPI 新增订阅失败", exc)
             return self._err(str(exc), status_code=500)
 
     async def handle_update_subscription(self) -> Any:
         body = await self._read_json()
-        try:
-            sub_id = int(body.get("sub_id") or 0)
-        except (TypeError, ValueError):
-            sub_id = 0
-        if sub_id <= 0:
+        sub_id = _parse_pos_int(body.get("sub_id"))
+        if sub_id is None:
             return self._err("缺少有效的订阅编号 sub_id")
 
-        enabled = body.get("enabled") if isinstance(body.get("enabled"), bool) else None
-        pmode = (
-            str(body.get("push_mode_override")).strip().lower()
-            if body.get("push_mode_override") is not None
-            else None
+        enabled: bool | None = None
+        if "enabled" in body and body.get("enabled") is not None and body.get("enabled") != "":
+            enabled = _parse_bool(body.get("enabled"))
+            if enabled is None:
+                return self._err("enabled 参数格式不合法")
+
+        pmode = _normalize_push_mode_override(
+            body.get("push_mode_override"),
+            default_when_empty=None,
         )
+        if pmode == "__invalid__":
+            return self._err("不支持的推送方式 push_mode_override")
+
         slabel = (
             str(body.get("session_label")).strip()
             if body.get("session_label") is not None
             else None
         )
-        reset_latest = bool(body.get("reset_to_latest", False))
+
+        reset_latest = False
+        if (
+            "reset_to_latest" in body
+            and body.get("reset_to_latest") is not None
+            and body.get("reset_to_latest") != ""
+        ):
+            parsed_reset = _parse_bool(body.get("reset_to_latest"))
+            if parsed_reset is None:
+                return self._err("reset_to_latest 参数格式不合法")
+            reset_latest = parsed_reset
 
         try:
             updated = await self._service.update_subscription(
@@ -418,15 +543,13 @@ class SubscriptionWebApi:
         except MangaForwardError as exc:
             return self._err(str(exc))
         except Exception as exc:
+            self._log_err("WebAPI 修改订阅失败", exc)
             return self._err(str(exc), status_code=500)
 
     async def handle_delete_subscription(self) -> Any:
         body = await self._read_json()
-        try:
-            sub_id = int(body.get("sub_id") or 0)
-        except (TypeError, ValueError):
-            sub_id = 0
-        if sub_id <= 0:
+        sub_id = _parse_pos_int(body.get("sub_id"))
+        if sub_id is None:
             return self._err("缺少有效的订阅编号 sub_id")
 
         removed = await self._service.store.delete_subscriptions([sub_id])
@@ -442,12 +565,9 @@ class SubscriptionWebApi:
             return self._err("请至少勾选一条订阅记录")
         sub_ids: list[int] = []
         for x in raw_ids:
-            try:
-                val = int(x)
-                if val > 0:
-                    sub_ids.append(val)
-            except (TypeError, ValueError):
-                continue
+            val = _parse_pos_int(x)
+            if val is not None and val not in sub_ids:
+                sub_ids.append(val)
         if not sub_ids:
             return self._err("请至少勾选一条有效的订阅记录")
 
@@ -464,11 +584,8 @@ class SubscriptionWebApi:
 
     async def handle_test_subscription(self) -> Any:
         body = await self._read_json()
-        try:
-            sub_id = int(body.get("sub_id") or 0)
-        except (TypeError, ValueError):
-            sub_id = 0
-        if sub_id <= 0:
+        sub_id = _parse_pos_int(body.get("sub_id"))
+        if sub_id is None:
             return self._err("缺少有效的订阅编号 sub_id")
 
         try:
@@ -477,24 +594,23 @@ class SubscriptionWebApi:
         except MangaForwardError as exc:
             return self._err(str(exc))
         except Exception as exc:
-            logger.exception("WebAPI 测试推送异常")
+            self._log_err("WebAPI 测试推送异常", exc)
             return self._err(str(exc), status_code=500)
 
     async def handle_poll_subscriptions(self) -> Any:
         body = await self._read_json()
         raw_sid = body.get("sub_id")
         sub_id: int | None = None
-        if raw_sid is not None and str(raw_sid).strip():
-            try:
-                sub_id = int(raw_sid)
-            except (TypeError, ValueError):
+        if raw_sid is not None and not (isinstance(raw_sid, str) and not raw_sid.strip()):
+            sub_id = _parse_pos_int(raw_sid)
+            if sub_id is None:
                 return self._err("sub_id 格式不合法")
 
         try:
             summary = await self._service.poll_once(sub_id=sub_id, trigger="auto")
             return _ok({"summary": summary.to_dict()})
         except Exception as exc:
-            logger.exception("WebAPI 手动巡检异常")
+            self._log_err("WebAPI 手动巡检异常", exc)
             return self._err(str(exc), status_code=500)
 
     async def handle_list_history(self) -> Any:
@@ -502,7 +618,11 @@ class SubscriptionWebApi:
             kw = self._query_param("keyword")
             st = self._query_param("status", "all")
             raw_sid = self._query_param("sub_id")
-            sid = int(raw_sid) if raw_sid.isdigit() else None
+            sid: int | None = None
+            if raw_sid:
+                sid = _parse_pos_int(raw_sid)
+                if sid is None:
+                    return self._err("sub_id 格式不合法")
             raw_limit = self._query_param("limit", "100")
             limit = _clamp_int(raw_limit, 100, 1, 250)
 
@@ -514,15 +634,13 @@ class SubscriptionWebApi:
             )
             return _ok({"items": [r.to_dict() for r in records], "total": len(records)})
         except Exception as exc:
+            self._log_err("WebAPI 历史查询失败", exc)
             return self._err(str(exc), status_code=500)
 
     async def handle_retry_history(self) -> Any:
         body = await self._read_json()
-        try:
-            history_id = int(body.get("history_id") or 0)
-        except (TypeError, ValueError):
-            history_id = 0
-        if history_id <= 0:
+        history_id = _parse_pos_int(body.get("history_id"))
+        if history_id is None:
             return self._err("缺少有效的历史记录编号 history_id")
 
         try:
@@ -531,12 +649,22 @@ class SubscriptionWebApi:
         except MangaForwardError as exc:
             return self._err(str(exc))
         except Exception as exc:
-            logger.exception("WebAPI 重试历史推送失败")
+            self._log_err("WebAPI 重试历史推送失败", exc)
             return self._err(str(exc), status_code=500)
 
     async def handle_clear_history(self) -> Any:
         body = await self._read_json()
-        status = str(body.get("status") or "all").strip().lower()
+        raw_status = body.get("status")
+        if raw_status is None or (isinstance(raw_status, str) and not raw_status.strip()):
+            status = "all"
+        elif isinstance(raw_status, str) and raw_status.strip().lower() in (
+            "all",
+            "failed",
+            "success",
+        ):
+            status = raw_status.strip().lower()
+        else:
+            return self._err(f"不支持的清理状态：{raw_status}")
         removed = await self._service.store.clear_history(status=status)
         return _ok({"removed": removed})
 
@@ -546,29 +674,54 @@ class SubscriptionWebApi:
         if not isinstance(raw_cfg, dict):
             return self._err("当前配置对象不可写", status_code=500)
 
+        bool_updates: dict[str, bool] = {}
+        for bkey in ("enabled", "send_update_notice", "group_admin_only"):
+            if bkey in body and body[bkey] is not None and body[bkey] != "":
+                parsed_b = _parse_bool(body[bkey])
+                if parsed_b is None:
+                    return self._err(f"{bkey} 参数格式不合法")
+                bool_updates[bkey] = parsed_b
+
+        next_push_mode: str | None = None
+        if "push_mode" in body and body["push_mode"] is not None:
+            if isinstance(body["push_mode"], bool) or not isinstance(body["push_mode"], str):
+                return self._err("不支持的默认推送方式")
+            pm = body["push_mode"].strip().lower()
+            if pm:
+                if pm not in ("full_chapter", "text_only"):
+                    return self._err(f"不支持的默认推送方式：{pm}")
+                next_push_mode = pm
+
+        if "check_interval_min" in body and isinstance(body["check_interval_min"], bool):
+            return self._err("check_interval_min 参数格式不合法")
+        if "max_catchup_chapters" in body and isinstance(body["max_catchup_chapters"], bool):
+            return self._err("max_catchup_chapters 参数格式不合法")
+
         sub_section = raw_cfg.get("subscription")
         if not isinstance(sub_section, dict):
             sub_section = {}
             raw_cfg["subscription"] = sub_section
 
-        if "enabled" in body:
-            sub_section["enabled"] = bool(body["enabled"])
-        if "check_interval_min" in body:
+        for bkey, bval in bool_updates.items():
+            sub_section[bkey] = bval
+        if (
+            "check_interval_min" in body
+            and body["check_interval_min"] is not None
+            and body["check_interval_min"] != ""
+        ):
             sub_section["check_interval_min"] = _clamp_int(
                 body["check_interval_min"],
                 30,
                 5,
                 1440,
             )
-        if "push_mode" in body:
-            pm = str(body["push_mode"] or "").strip().lower()
-            if pm in ("full_chapter", "text_only"):
-                sub_section["push_mode"] = pm
-        if "send_update_notice" in body:
-            sub_section["send_update_notice"] = bool(body["send_update_notice"])
-        if "group_admin_only" in body:
-            sub_section["group_admin_only"] = bool(body["group_admin_only"])
-        if "max_catchup_chapters" in body:
+        if next_push_mode is not None:
+            sub_section["push_mode"] = next_push_mode
+        if (
+            "max_catchup_chapters" in body
+            and body["max_catchup_chapters"] is not None
+            and body["max_catchup_chapters"] != ""
+        ):
             sub_section["max_catchup_chapters"] = _clamp_int(
                 body["max_catchup_chapters"],
                 0,
@@ -586,7 +739,8 @@ class SubscriptionWebApi:
             elif callable(save_sync):
                 save_sync()
         except Exception as exc:
-            logger.warning(f"持久化插件配置文件时出现警告：{exc}")
+            safe_warn = redact_secrets(f"{type(exc).__name__}: {exc}", self._secrets())
+            logger.warning(f"持久化插件配置文件时出现警告：{safe_warn}")
 
         parsed = self._orchestrator.current_config()
         return _ok(

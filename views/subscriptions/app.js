@@ -22,6 +22,20 @@
       .replace(/'/g, "&#39;");
   }
 
+  function safeHttpUrl(raw) {
+    const str = String(raw ?? "").trim();
+    if (!str) return "";
+    try {
+      const parsed = new URL(str);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+    } catch (_err) {
+      return "";
+    }
+    return "";
+  }
+
   function formatTime(ts) {
     const num = Number(ts || 0);
     if (!num) return "—";
@@ -133,11 +147,12 @@
     } else {
       distBox.innerHTML = `<div class="dist-list">${dist
         .map((d) => {
-          const pct = Math.min(100, Math.round((d.count / total) * 100));
+          const cnt = Number(d.count) || 0;
+          const pct = Math.min(100, Math.round((cnt / total) * 100));
           return `<div>
             <div class="dist-row-head">
               <strong>${escapeHtml(d.name)}</strong>
-              <span>${d.count} 条 (${pct}%)</span>
+              <span>${cnt} 条 (${pct}%)</span>
             </div>
             <div class="dist-bar-bg"><div class="dist-bar-fill" style="width:${pct}%"></div></div>
           </div>`;
@@ -218,9 +233,11 @@
       <tbody>
         ${items
           .map((s) => {
-            const checked = state.selectedSubIds.has(s.sub_id) ? "checked" : "";
-            const titleNode = s.manga_url
-              ? `<a class="manga-cell-title" href="${escapeHtml(s.manga_url)}" target="_blank" rel="noopener noreferrer">《${escapeHtml(s.manga_title)}》</a>`
+            const subId = Number(s.sub_id) || 0;
+            const checked = state.selectedSubIds.has(subId) ? "checked" : "";
+            const safeUrl = safeHttpUrl(s.manga_url);
+            const titleNode = safeUrl
+              ? `<a class="manga-cell-title" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">《${escapeHtml(s.manga_title)}》</a>`
               : `<span class="manga-cell-title">《${escapeHtml(s.manga_title)}》</span>`;
             const authors =
               s.authors && s.authors.length ? ` · ${escapeHtml(s.authors.join(" / "))}` : "";
@@ -229,13 +246,14 @@
               ? `<span class="badge badge-ok">● 启用中</span>`
               : `<span class="badge badge-paused">⏸ 已暂停</span>`;
             if (s.enabled && s.last_error) {
-              statusHtml = `<span class="badge badge-err">⚠️ 异常 (${s.consecutive_failures})</span>
+              const failCnt = Number(s.consecutive_failures) || 0;
+              statusHtml = `<span class="badge badge-err">⚠️ 异常 (${failCnt})</span>
                 <div class="err-reason">${escapeHtml(s.last_error)}</div>`;
             }
 
             return `<tr>
-              <td><input type="checkbox" class="row-select-chk" data-sub-id="${s.sub_id}" ${checked} /></td>
-              <td><code>#${s.sub_id}</code></td>
+              <td><input type="checkbox" class="row-select-chk" data-sub-id="${subId}" ${checked} /></td>
+              <td><code>#${subId}</code></td>
               <td>
                 <div>${titleNode}</div>
                 <div class="sub-meta">${sourceTagHtml(s.source, s.source_name, s.pinned_source)}${authors}</div>
@@ -252,19 +270,19 @@
               <td>${statusHtml}</td>
               <td>
                 <div class="row-actions">
-                  <button type="button" class="btn btn-sm btn-secondary" data-action="toggle" data-sub-id="${s.sub_id}">
+                  <button type="button" class="btn btn-sm btn-secondary" data-action="toggle" data-sub-id="${subId}">
                     ${s.enabled ? "暂停" : "启用"}
                   </button>
-                  <button type="button" class="btn btn-sm btn-secondary" data-action="test" data-sub-id="${s.sub_id}">
+                  <button type="button" class="btn btn-sm btn-secondary" data-action="test" data-sub-id="${subId}">
                     🚀 测试推送
                   </button>
-                  <button type="button" class="btn btn-sm btn-secondary" data-action="poll-one" data-sub-id="${s.sub_id}">
+                  <button type="button" class="btn btn-sm btn-secondary" data-action="poll-one" data-sub-id="${subId}">
                     检查更新
                   </button>
-                  <button type="button" class="btn btn-sm btn-secondary" data-action="edit" data-sub-id="${s.sub_id}">
+                  <button type="button" class="btn btn-sm btn-secondary" data-action="edit" data-sub-id="${subId}">
                     编辑
                   </button>
-                  <button type="button" class="btn btn-sm btn-danger" data-action="delete" data-sub-id="${s.sub_id}">
+                  <button type="button" class="btn btn-sm btn-danger" data-action="delete" data-sub-id="${subId}">
                     删除
                   </button>
                 </div>
@@ -311,6 +329,8 @@
       <tbody>
         ${items
           .map((r) => {
+            const histId = Number(r.history_id) || 0;
+            const subId = Number(r.sub_id) || 0;
             const stHtml =
               r.status === "success"
                 ? `<span class="badge badge-ok">✅ 成功</span>`
@@ -319,7 +339,7 @@
               <td>${formatTime(r.timestamp)}</td>
               <td>
                 <div><strong>《${escapeHtml(r.manga_title)}》 ${escapeHtml(r.chapter_title)}</strong></div>
-                <div class="sub-meta">订阅 #${r.sub_id}</div>
+                <div class="sub-meta">订阅 #${subId}</div>
               </td>
               <td>${sourceTagHtml(r.source, r.source_name, false)}</td>
               <td>
@@ -330,7 +350,7 @@
               <td>${r.push_mode === "text_only" ? "文字提醒" : "整话转发"}</td>
               <td>${stHtml}</td>
               <td>
-                <button type="button" class="btn btn-sm btn-secondary" data-hist-retry="${r.history_id}">
+                <button type="button" class="btn btn-sm btn-secondary" data-hist-retry="${histId}">
                   ↻ 重试推送
                 </button>
               </td>
@@ -493,9 +513,19 @@
       try {
         const res = await apiPost("subscriptions/poll", {});
         const sum = res.summary || {};
-        showToast(
-          `检查完成：共检查 ${sum.checked_mangas || 0} 部漫画，发现新章节 ${sum.updates_detected || 0} 话，成功推送 ${sum.pushed_success || 0} 次`,
-        );
+        const errs = Array.isArray(sum.errors) ? sum.errors : [];
+        const failedCnt = Number(sum.pushed_failed) || 0;
+        if (errs.length > 0 || failedCnt > 0) {
+          const errHint = errs.length > 0 ? `；异常：${errs[0]}` : "";
+          showToast(
+            `检查完成：共检查 ${sum.checked_mangas || 0} 部漫画，成功推送 ${sum.pushed_success || 0} 次，失败 ${failedCnt} 次${errHint}`,
+            "error",
+          );
+        } else {
+          showToast(
+            `检查完成：共检查 ${sum.checked_mangas || 0} 部漫画，发现新章节 ${sum.updates_detected || 0} 话，成功推送 ${sum.pushed_success || 0} 次`,
+          );
+        }
         await refreshAll();
       } catch (err) {
         showToast(err.message || "巡检失败", "error");
@@ -515,7 +545,12 @@
       try {
         await loadTargets();
       } catch (err) {
-        showToast(err.message || "加载会话列表失败", "error");
+        const pfSelect = document.getElementById("addPlatformId");
+        if (pfSelect && !pfSelect.options.length) {
+          pfSelect.innerHTML = `<option value="aiocqhttp">aiocqhttp</option>`;
+        }
+        setTargetInputMode("manual");
+        showToast(err.message || "加载会话列表失败，已切换为手动填写模式", "error");
       }
     });
 
@@ -523,11 +558,14 @@
       btn.addEventListener("click", () => setTargetInputMode(btn.dataset.targetMode));
     });
 
-    document.getElementById("addMangaQuery").addEventListener("input", () => {
+    function clearPickedCandidates() {
       state.pickedCandidate = null;
       state.candidates = [];
       renderCandidates();
-    });
+    }
+
+    document.getElementById("addMangaQuery").addEventListener("input", clearPickedCandidates);
+    document.getElementById("addSourceSelect").addEventListener("change", clearPickedCandidates);
 
     async function fetchAndShowTop5Candidates() {
       const query = document.getElementById("addMangaQuery").value.trim();
@@ -592,6 +630,10 @@
         query,
         source: state.pickedCandidate.source,
         manga_id: state.pickedCandidate.manga_id,
+        manga_title: state.pickedCandidate.title || "",
+        authors: Array.isArray(state.pickedCandidate.authors) ? state.pickedCandidate.authors : [],
+        cover_url: state.pickedCandidate.cover_url || "",
+        manga_url: safeHttpUrl(state.pickedCandidate.url || ""),
         pinned_source: document.getElementById("addSourceSelect").value !== "auto",
         push_mode_override: pushMode,
       };
@@ -711,6 +753,7 @@
           await refreshAll();
         } catch (err) {
           showToast(err.message || "测试推送失败", "error");
+          await refreshAll();
         } finally {
           btn.disabled = false;
           btn.textContent = oldText;
@@ -720,11 +763,22 @@
         try {
           const res = await apiPost("subscriptions/poll", { sub_id: subId });
           const sum = res.summary || {};
-          showToast(
-            sum.updates_detected > 0
-              ? `发现并处理 ${sum.updates_detected} 话新章节`
-              : `《${sub.manga_title}》暂无新章节更新`,
-          );
+          const errs = Array.isArray(sum.errors) ? sum.errors : [];
+          const failedCnt = Number(sum.pushed_failed) || 0;
+          if (errs.length > 0) {
+            showToast(`检查异常：${errs[0]}`, "error");
+          } else if (failedCnt > 0) {
+            showToast(
+              `发现 ${sum.updates_detected || 0} 话新章节，成功推送 ${sum.pushed_success || 0} 次，失败 ${failedCnt} 次`,
+              "error",
+            );
+          } else {
+            showToast(
+              sum.updates_detected > 0
+                ? `发现并处理 ${sum.updates_detected} 话新章节`
+                : `《${sub.manga_title}》暂无新章节更新`,
+            );
+          }
           await refreshAll();
         } catch (err) {
           showToast(err.message || "检查失败", "error");
@@ -844,7 +898,7 @@
           group_admin_only: document.getElementById("cfgAdminOnly").checked,
         });
         showToast("订阅全局设置已保存并立即生效");
-        await loadOverview();
+        await refreshAll();
       } catch (err) {
         showToast(err.message || "保存设置失败", "error");
       } finally {

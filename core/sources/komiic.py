@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import datetime
 from typing import Any
 
@@ -104,6 +106,8 @@ class KomiicSource(BaseMangaSource):
         self._get_cfg = cfg_getter
         self._http = http
         self._auth = auth
+        self._refresh_pages_lock = asyncio.Lock()
+        self._refreshed_pages_cache: dict[tuple[str, str], tuple[float, list[PageSpec]]] = {}
 
     @property
     def cfg(self) -> KomiicConfig:
@@ -117,14 +121,14 @@ class KomiicSource(BaseMangaSource):
         c = self.cfg
         return bool(c.username.strip() and c.password)
 
-    async def _graphql(
+    async def _graphql_with_auth(
         self,
         operation_name: str,
         query: str,
         variables: dict[str, Any],
         *,
         force_refresh: bool = False,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         auth_headers = await self._auth.get_komiic_auth_headers(
             self.cfg, force_refresh=force_refresh
         )
@@ -147,7 +151,9 @@ class KomiicSource(BaseMangaSource):
         )
         if resp.status == 401 and not force_refresh and self._has_relogin_capability():
             logger.info("Komiic GraphQL 返回 401，正在自动刷新登录态后重试…")
-            return await self._graphql(operation_name, query, variables, force_refresh=True)
+            return await self._graphql_with_auth(
+                operation_name, query, variables, force_refresh=True
+            )
         if resp.status != 200:
             raise RuntimeError(f"Komiic GraphQL 请求失败 ({operation_name}): HTTP {resp.status}")
 
@@ -156,7 +162,23 @@ class KomiicSource(BaseMangaSource):
         if isinstance(errors, list) and errors and not payload.get("data"):
             msg = "; ".join(str(e.get("message") or e) for e in errors if isinstance(e, dict))
             raise RuntimeError(f"Komiic GraphQL 错误: {msg or errors}")
-        return payload.get("data") or {}
+        return payload.get("data") or {}, auth_headers
+
+    async def _graphql(
+        self,
+        operation_name: str,
+        query: str,
+        variables: dict[str, Any],
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        data, _ = await self._graphql_with_auth(
+            operation_name,
+            query,
+            variables,
+            force_refresh=force_refresh,
+        )
+        return data
 
     async def search_manga(
         self,
@@ -308,7 +330,7 @@ class KomiicSource(BaseMangaSource):
         *,
         force_refresh: bool,
     ) -> list[PageSpec]:
-        data = await self._graphql(
+        data, auth_headers = await self._graphql_with_auth(
             "imagesByChapterId",
             _IMAGES_GQL,
             {"chapterId": chapter.chapter_id},
@@ -318,9 +340,6 @@ class KomiicSource(BaseMangaSource):
         if not isinstance(raw_images, list) or not raw_images:
             raise SourceAuthError(f"Komiic 未返回《{manga.title}》{chapter.title} 的图片列表")
 
-        auth_headers = await self._auth.get_komiic_auth_headers(
-            self.cfg, force_refresh=force_refresh
-        )
         specs: list[PageSpec] = []
         for idx, img in enumerate(raw_images):
             if not isinstance(img, dict):
@@ -347,18 +366,38 @@ class KomiicSource(BaseMangaSource):
             raise SourceAuthError(f"Komiic《{manga.title}》{chapter.title} 图片列表为空")
         return specs
 
+    async def refresh_all_page_urls(
+        self,
+        manga: MangaCandidate,
+        chapter: ChapterInfo,
+    ) -> list[PageSpec] | None:
+        if not self._has_relogin_capability():
+            return None
+        key = (manga.manga_id, chapter.chapter_id)
+        try:
+            async with self._refresh_pages_lock:
+                now = time.monotonic()
+                cached = self._refreshed_pages_cache.get(key)
+                if cached is not None and (now - cached[0]) < 2.5:
+                    return cached[1]
+                refreshed = await self._build_page_specs(manga, chapter, force_refresh=True)
+                if len(self._refreshed_pages_cache) >= 8:
+                    self._refreshed_pages_cache.clear()
+                self._refreshed_pages_cache[key] = (now, refreshed)
+                return refreshed
+        except Exception as exc:
+            logger.debug(
+                f"Komiic 批量刷新章节鉴权 Cookie 失败 ({manga.title} {chapter.title}): {exc}"
+            )
+            return None
+
     async def refresh_single_page_url(
         self,
         manga: MangaCandidate,
         chapter: ChapterInfo,
         page_index: int,
     ) -> PageSpec | None:
-        if not self._has_relogin_capability():
-            return None
-        try:
-            refreshed = await self._build_page_specs(manga, chapter, force_refresh=True)
-            if 0 <= page_index < len(refreshed):
-                return refreshed[page_index]
-        except Exception as exc:
-            logger.debug(f"Komiic 刷新单页鉴权 Cookie 失败 (page={page_index}): {exc}")
+        refreshed = await self.refresh_all_page_urls(manga, chapter)
+        if refreshed is not None and 0 <= page_index < len(refreshed):
+            return refreshed[page_index]
         return None

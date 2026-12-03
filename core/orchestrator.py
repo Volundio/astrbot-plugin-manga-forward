@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import stat
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,21 @@ from .text_utils import format_chapter_num, normalize_for_match, to_simplified
 MIN_ACCEPT_MATCH_SCORE = 0.52
 
 
+def _is_root_temp_artifact(name: str) -> bool:
+    return name.endswith((".tmp", ".part")) or ".tmp." in name
+
+
+def _build_cross_source_chapter_spec(chap: ChapterInfo) -> str:
+    """构造跨源补偿回退的章节定位表达式，严格隔离正篇话、单行本卷与番外杂项。"""
+    if chap.number is not None and chap.sub_order == 0:
+        num_str = format_chapter_num(chap.number)
+        if chap.kind == ChapterKind.CHAPTER:
+            return f"第{chap.part_number}部 第{num_str}话" if chap.part_number else f"第{num_str}话"
+        if chap.kind == ChapterKind.VOLUME:
+            return f"第{num_str}卷"
+    return chap.title
+
+
 class BoundedTaskLimiter:
     """有界并发与等待队列背压控制器，防止极端刷屏请求无限堆积导致内存暴涨。"""
 
@@ -75,7 +92,7 @@ class BoundedTaskLimiter:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         async with self._cond:
             self._active = max(0, self._active - 1)
-            self._cond.notify(1)
+            self._cond.notify(max(1, self._max_concurrent - self._active))
 
 
 class MangaForwardOrchestrator:
@@ -148,20 +165,36 @@ class MangaForwardOrchestrator:
             cfg.network.max_waiting_tasks,
         )
 
-    def _clean_root_tmp_files_sync(self) -> int:
+    def _clean_root_tmp_files_sync(self, min_tmp_age_sec: float = 60.0) -> int:
         if not self._data_dir.exists():
             return 0
+        now = time.time()
         removed = 0
         for entry in list(self._data_dir.iterdir()):
-            if entry.is_file() and entry.suffix in (".tmp", ".part"):
+            if not _is_root_temp_artifact(entry.name):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if min_tmp_age_sec > 0 and (now - st.st_mtime) < min_tmp_age_sec:
+                continue
+            try:
                 entry.unlink(missing_ok=True)
                 removed += 1
+            except OSError:
+                pass
         return removed
 
-    async def run_maintenance(self) -> tuple[bool, int]:
+    async def run_maintenance(self, *, min_tmp_age_sec: float = 60.0) -> tuple[bool, int]:
         """后台周期巡检：释放长时间闲置的内存索引，清理过期索引分片与 `.tmp`/`.part` 垃圾文件。"""
         cfg = self.current_config()
-        root_removed = await asyncio.to_thread(self._clean_root_tmp_files_sync)
+        root_removed = await asyncio.to_thread(
+            self._clean_root_tmp_files_sync,
+            min_tmp_age_sec,
+        )
         evicted_ram, cache_removed = await self._zmh_shadow.run_maintenance(
             idle_unload_sec=cfg.network.index_idle_unload_min * 60.0,
             disk_max_age_sec=cfg.network.cache_max_age_hours * 3600.0,
@@ -247,6 +280,7 @@ class MangaForwardOrchestrator:
         page_specs = await source.fetch_chapter_pages(cand, matched_chapter)
         dest_dir = temp_scope.subdir(subdir_tag)
         want_comments = cfg.comments.enable_comments and source.source_id.supports_comments
+        secrets = self._collect_secrets(cfg)
 
         async def _safe_fetch_comments(
             _want: bool = want_comments,
@@ -262,9 +296,10 @@ class MangaForwardOrchestrator:
                     max_count=cfg.comments.max_comments,
                 )
             except Exception as c_exc:
+                safe_c = redact_secrets(str(c_exc), secrets)
                 logger.warning(
                     f"[{source.source_id.display_name}] 拉取章末吐槽失败，已忽略 "
-                    f"({_cand.title} {_chap.title}): {c_exc}"
+                    f"({_cand.title} {_chap.title}): {safe_c}"
                 )
                 return []
 
@@ -298,11 +333,13 @@ class MangaForwardOrchestrator:
                     max_image_bytes=max_single_img_bytes,
                 )
             except Exception as r_exc:
+                safe_r = redact_secrets(str(r_exc), secrets)
                 logger.warning(
                     f"[{source.source_id.display_name}] 远程渲染章末吐槽图片失败 "
-                    f"({cand.title} {matched_chapter.title}): {r_exc}"
+                    f"({cand.title} {matched_chapter.title}): {safe_r}"
                 )
                 comment_image_paths = []
+                await temp_scope.clear_subdir(f"{subdir_tag}_comments")
                 if not cfg.comments.fallback_to_text:
                     comments = []
 
@@ -471,16 +508,7 @@ class MangaForwardOrchestrator:
                         f"[{selected_source.source_id.display_name}] 批量第 {c_idx}/{total_chaps} 话 "
                         f"({chap.title}) 下载失败，尝试跨源回退补偿：{safe_p}"
                     )
-                    if chap.number is not None and chap.sub_order == 0:
-                        unit = "卷" if chap.kind == ChapterKind.VOLUME else "话"
-                        num_str = format_chapter_num(chap.number)
-                        sub_spec = (
-                            f"第{chap.part_number}部 第{num_str}{unit}"
-                            if chap.part_number
-                            else f"第{num_str}{unit}"
-                        )
-                    else:
-                        sub_spec = chap.title
+                    sub_spec = _build_cross_source_chapter_spec(chap)
                     sub_target = parse_chapter_target(sub_spec)
                     for fb_sid in sources_order:
                         if fb_sid == selected_source.source_id:
@@ -829,16 +857,7 @@ class MangaForwardOrchestrator:
                     f"[{source_id.display_name}] 订阅推送下载《{manga.title}》({chapter.title}) 失败，"
                     f"尝试跨源补偿：{safe_p}"
                 )
-                if chapter.number is not None and chapter.sub_order == 0:
-                    unit = "卷" if chapter.kind == ChapterKind.VOLUME else "话"
-                    num_str = format_chapter_num(chapter.number)
-                    sub_spec = (
-                        f"第{chapter.part_number}部 第{num_str}{unit}"
-                        if chapter.part_number
-                        else f"第{num_str}{unit}"
-                    )
-                else:
-                    sub_spec = chapter.title
+                sub_spec = _build_cross_source_chapter_spec(chapter)
                 sub_target = parse_chapter_target(sub_spec)
 
                 for fb_sid in cfg.enabled_sources_in_order():

@@ -68,9 +68,75 @@ _QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
     ("“", "”"),
     ("‘", "’"),
     ("《", "》"),
+    ("〈", "〉"),
     ("「", "」"),
     ("『", "』"),
+    ("«", "»"),
 )
+
+_COMMA_CHARS = ",，、"
+_LIST_ATOM_RE = re.compile(
+    rf"^(?:(?:第\s*|ch\.?\s*|ep\.?\s*|vol\.?\s*|卷\s*)?[{_NUM_CHARS}]+\s*(?:话|話|回|章|集|卷|册|冊|单行本)?(?:\s*(?:[-~～—–]|(?:\.\.)|至|到)\s*(?:第\s*|ch\.?\s*|ep\.?\s*|vol\.?\s*|卷\s*)?[{_NUM_CHARS}]+\s*(?:话|話|回|章|集|卷|册|冊|单行本)?)?)$",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_comma_atoms(piece: str) -> bool:
+    cleaned = piece.strip(_COMMA_CHARS).strip()
+    if not cleaned:
+        return False
+    sub_atoms = [a.strip() for a in re.split(r"[,，、]+", cleaned) if a.strip()]
+    return bool(sub_atoms) and all(bool(_LIST_ATOM_RE.match(a)) for a in sub_atoms)
+
+
+def _try_split_spaced_comma_batch(tokens: list[str]) -> tuple[str, str] | None:
+    """识别末尾带空格的逗号/顿号多话列表（如 `电锯人 1, 3, 5话`），要求相邻 token 边界显式存在 `,`/`，`/`、`。"""
+    if len(tokens) < 3:
+        return None
+
+    idx = len(tokens) - 1
+    cur = tokens[idx]
+    if not _is_valid_comma_atoms(cur):
+        return None
+
+    has_leading_sep = cur[0] in _COMMA_CHARS
+    collected: list[str] = [cur.strip(_COMMA_CHARS).strip()]
+
+    while idx > 0:
+        if has_leading_sep:
+            prev = tokens[idx - 1]
+            if all(ch in _COMMA_CHARS for ch in prev):
+                idx -= 1
+                continue
+            if not _is_valid_comma_atoms(prev):
+                return None
+            collected.append(prev.strip(_COMMA_CHARS).strip())
+            has_leading_sep = prev[0] in _COMMA_CHARS
+            idx -= 1
+        elif all(ch in _COMMA_CHARS for ch in tokens[idx - 1]) and idx >= 2:
+            prev = tokens[idx - 2]
+            if not _is_valid_comma_atoms(prev):
+                break
+            collected.append(prev.strip(_COMMA_CHARS).strip())
+            has_leading_sep = prev[0] in _COMMA_CHARS
+            idx -= 2
+        elif tokens[idx - 1][-1] in _COMMA_CHARS:
+            prev = tokens[idx - 1]
+            if not _is_valid_comma_atoms(prev):
+                break
+            collected.append(prev.strip(_COMMA_CHARS).strip())
+            has_leading_sep = prev[0] in _COMMA_CHARS
+            idx -= 1
+        else:
+            break
+
+    if len(collected) < 2 or idx < 1 or has_leading_sep:
+        return None
+
+    merged_list = ",".join(reversed(collected))
+    if idx >= 2 and _PART_TOKEN_RE.match(tokens[idx - 1]):
+        return _strip_outer_quotes(" ".join(tokens[: idx - 1])), f"{tokens[idx - 1]} {merged_list}"
+    return _strip_outer_quotes(" ".join(tokens[:idx])), merged_list
 
 
 def _strip_outer_quotes(text: str) -> str:
@@ -131,6 +197,11 @@ def _split_unquoted_manga_and_chapter(text: str) -> tuple[str, str]:
     ):
         return _strip_outer_quotes(" ".join(tokens[:-2])), f"{tokens[-2]} {tokens[-1]}"
 
+    # 情况 C2：末尾为带空格的逗号/顿号离散话数列表，如 `电锯人 1, 3, 5话` / `异剑战记 第二部 1, 3, 5话`
+    comma_batch = _try_split_spaced_comma_batch(tokens)
+    if comma_batch is not None:
+        return comma_batch
+
     # 情况 D：常规右侧单 token 切分（左侧完整保留可能含空格的漫画名）
     parts = text.rsplit(maxsplit=1)
     return _strip_outer_quotes(parts[0]), parts[1].strip()
@@ -168,10 +239,11 @@ def parse_manga_command(raw_args: str) -> ParsedMangaCommand:
             end_idx = text.find(right, len(left))
             if end_idx > len(left):
                 rest = text[end_idx + len(right) :].strip()
-                if rest:
-                    manga_part = text[len(left) : end_idx].strip()
-                    chapter_part = rest
-                    break
+                if not rest:
+                    raise CommandUsageError(USAGE_TEXT)
+                manga_part = text[len(left) : end_idx].strip()
+                chapter_part = rest
+                break
 
     # 2. 空格分隔切分（支持复合部/章/前篇后缀）
     if not manga_part and (" " in text or "\t" in text):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,12 +24,53 @@ def _as_dict(val: Any) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def _as_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            return default
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off"):
+            return False
+        return default
+    return default
+
+
 def _clamp_int(val: Any, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
     try:
-        parsed = int(val)
-    except (TypeError, ValueError):
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return default
+            if s.lstrip("+-").isdigit():
+                parsed = int(s)
+            else:
+                fval = float(s)
+                if not math.isfinite(fval):
+                    return default
+                parsed = int(fval)
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                return default
+            parsed = int(val)
+        else:
+            parsed = int(val)
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(minimum, min(maximum, parsed))
+
+
+def _strip_http_scheme(raw_domain: str) -> str:
+    return re.sub(r"^https?://", "", raw_domain.strip(), flags=re.IGNORECASE).strip("/")
 
 
 @dataclass(slots=True)
@@ -158,17 +201,17 @@ class PluginConfig:
         if need_login_val not in ("any", "only1", "only0"):
             need_login_val = "any"
         zmh_cfg = ZaimanhuaConfig(
-            enabled=bool(zmh_raw.get("enabled", True)),
+            enabled=_as_bool(zmh_raw.get("enabled"), True),
             search_site_url=(
                 str(zmh_raw.get("search_site_url") or DEFAULT_ZMH_SEARCH_URL).strip()
                 or DEFAULT_ZMH_SEARCH_URL
             ),
             need_login_filter=need_login_val,
             username=str(zmh_raw.get("username") or "").strip().strip("\"'“”"),
-            password=str(zmh_raw.get("password") or ""),
+            password="" if zmh_raw.get("password") is None else str(zmh_raw.get("password")),
             cookie=str(zmh_raw.get("cookie") or "").strip(),
-            prefer_cookie=bool(zmh_raw.get("prefer_cookie", False)),
-            auto_sign_in=bool(zmh_raw.get("auto_sign_in", False)),
+            prefer_cookie=_as_bool(zmh_raw.get("prefer_cookie"), False),
+            auto_sign_in=_as_bool(zmh_raw.get("auto_sign_in"), False),
         )
 
         cm_raw = _as_dict(cfg.get("copymanga"))
@@ -176,21 +219,13 @@ class PluginConfig:
         if res_val not in ("800", "1200", "1500"):
             res_val = "1500"
         cm_cfg = CopymangaConfig(
-            enabled=bool(cm_raw.get("enabled", True)),
+            enabled=_as_bool(cm_raw.get("enabled"), True),
             api_domain=(
-                str(cm_raw.get("api_domain") or DEFAULT_COPYMANGA_API_DOMAIN)
-                .strip()
-                .removeprefix("https://")
-                .removeprefix("http://")
-                .strip("/")
+                _strip_http_scheme(str(cm_raw.get("api_domain") or DEFAULT_COPYMANGA_API_DOMAIN))
                 or DEFAULT_COPYMANGA_API_DOMAIN
             ),
             web_domain=(
-                str(cm_raw.get("web_domain") or DEFAULT_COPYMANGA_WEB_DOMAIN)
-                .strip()
-                .removeprefix("https://")
-                .removeprefix("http://")
-                .strip("/")
+                _strip_http_scheme(str(cm_raw.get("web_domain") or DEFAULT_COPYMANGA_WEB_DOMAIN))
                 or DEFAULT_COPYMANGA_WEB_DOMAIN
             ),
             image_resolution=res_val,
@@ -199,15 +234,23 @@ class PluginConfig:
 
         km_raw = _as_dict(cfg.get("komiic"))
         km_base = str(km_raw.get("base_url") or DEFAULT_KOMIIC_BASE_URL).strip().rstrip("/")
-        if km_base and not km_base.startswith(("http://", "https://")):
-            km_base = f"https://{km_base}"
+        if km_base:
+            if not km_base.lower().startswith(("http://", "https://")):
+                km_base = f"https://{km_base}"
+            else:
+                km_base = re.sub(
+                    r"^(https?)://",
+                    lambda m: f"{m.group(1).lower()}://",
+                    km_base,
+                    flags=re.IGNORECASE,
+                )
         km_cfg = KomiicConfig(
-            enabled=bool(km_raw.get("enabled", True)),
+            enabled=_as_bool(km_raw.get("enabled"), True),
             base_url=km_base or DEFAULT_KOMIIC_BASE_URL,
             username=str(km_raw.get("username") or "").strip(),
-            password=str(km_raw.get("password") or ""),
+            password="" if km_raw.get("password") is None else str(km_raw.get("password")),
             cookie=str(km_raw.get("cookie") or "").strip(),
-            prefer_cookie=bool(km_raw.get("prefer_cookie", False)),
+            prefer_cookie=_as_bool(km_raw.get("prefer_cookie"), False),
         )
 
         cmt_raw = _as_dict(cfg.get("comments"))
@@ -215,22 +258,22 @@ class PluginConfig:
         if theme_val not in ("paper", "light", "dark"):
             theme_val = "paper"
         cmt_cfg = CommentsConfig(
-            enable_comments=bool(cmt_raw.get("enable_comments", True)),
+            enable_comments=_as_bool(cmt_raw.get("enable_comments"), True),
             comments_per_page=_clamp_int(cmt_raw.get("comments_per_page"), 20, 5, 50),
             max_comments=_clamp_int(cmt_raw.get("max_comments"), 60, 5, 200),
             t2i_endpoint=str(cmt_raw.get("t2i_endpoint") or "").strip(),
             theme=theme_val,
-            fallback_to_text=bool(cmt_raw.get("fallback_to_text", True)),
+            fallback_to_text=_as_bool(cmt_raw.get("fallback_to_text"), True),
         )
 
         dlv_raw = _as_dict(cfg.get("delivery"))
         dlv_cfg = DeliveryConfig(
-            include_header_node=bool(dlv_raw.get("include_header_node", True)),
+            include_header_node=_as_bool(dlv_raw.get("include_header_node"), True),
             max_pages_per_forward=_clamp_int(dlv_raw.get("max_pages_per_forward"), 60, 1, 1000),
             max_mb_per_forward=_clamp_int(dlv_raw.get("max_mb_per_forward"), 28, 1, 2048),
             max_batch_chapters=_clamp_int(dlv_raw.get("max_batch_chapters"), 10, 1, 200),
-            send_wait_tip=bool(dlv_raw.get("send_wait_tip", True)),
-            recall_wait_tip=bool(dlv_raw.get("recall_wait_tip", True)),
+            send_wait_tip=_as_bool(dlv_raw.get("send_wait_tip"), True),
+            recall_wait_tip=_as_bool(dlv_raw.get("recall_wait_tip"), True),
         )
 
         sub_raw = _as_dict(cfg.get("subscription"))
@@ -238,11 +281,11 @@ class PluginConfig:
         if push_mode_val not in ("full_chapter", "text_only"):
             push_mode_val = "full_chapter"
         sub_cfg = SubscriptionConfig(
-            enabled=bool(sub_raw.get("enabled", True)),
+            enabled=_as_bool(sub_raw.get("enabled"), True),
             check_interval_min=_clamp_int(sub_raw.get("check_interval_min"), 30, 5, 1440),
             push_mode=push_mode_val,
-            send_update_notice=bool(sub_raw.get("send_update_notice", True)),
-            group_admin_only=bool(sub_raw.get("group_admin_only", True)),
+            send_update_notice=_as_bool(sub_raw.get("send_update_notice"), True),
+            group_admin_only=_as_bool(sub_raw.get("group_admin_only"), True),
             max_catchup_chapters=_clamp_int(sub_raw.get("max_catchup_chapters"), 0, 0, 500),
         )
 
@@ -271,13 +314,39 @@ class PluginConfig:
         )
 
 
+_AUTH_HEADER_SECRET_RE = re.compile(r"(?i)(Authorization:\s*(?:Bearer|Token)\s+)\S+")
+_BEARER_TOKEN_SECRET_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}")
+_KV_SECRET_RE = re.compile(r"(?i)((?:komiic-access-token|passwd|password)\s*=\s*)[^&\s;,\"']+")
+
+
 def redact_secrets(text: str, secrets: list[str]) -> str:
     """将异常或日志文本中可能出现的密码/Token/Cookie 脱敏为 `***`。"""
     if not text:
         return ""
     masked = text
+    sub_secrets: list[str] = []
     for sec in secrets:
         clean = (sec or "").strip()
         if len(clean) >= 4 and clean in masked:
             masked = masked.replace(clean, "***")
+        unquoted = clean.strip("\"'“”")
+        if len(unquoted) >= 8 and unquoted != clean:
+            sub_secrets.append(unquoted)
+        stripped_prefix = re.sub(r"^(?:bearer|token)\s+", "", unquoted, flags=re.IGNORECASE).strip()
+        if len(stripped_prefix) >= 8 and stripped_prefix != clean:
+            sub_secrets.append(stripped_prefix)
+        if ";" in unquoted or "=" in unquoted:
+            for part in unquoted.split(";"):
+                if "=" in part:
+                    val = part.split("=", 1)[1].strip().strip("\"'")
+                    if len(val) >= 8:
+                        sub_secrets.append(val)
+
+    for sub in sorted(set(sub_secrets), key=len, reverse=True):
+        if sub in masked:
+            masked = masked.replace(sub, "***")
+
+    masked = _AUTH_HEADER_SECRET_RE.sub(r"\1***", masked)
+    masked = _BEARER_TOKEN_SECRET_RE.sub(r"\1***", masked)
+    masked = _KV_SECRET_RE.sub(r"\1***", masked)
     return masked

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import gc
 import gzip
 import hashlib
@@ -15,13 +16,16 @@ import os
 import re
 import shutil
 import struct
+import sys
 import time
 import unicodedata
+import uuid
 from array import array
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qs, urlsplit
 
 from astrbot.api import logger
@@ -114,6 +118,7 @@ class _LoadedIndex:
     meta_sep: str
     meta_shard_docs: int
     meta_shards: list[_MetaShard]
+    shard_end_offsets: list[int]
     doc_ids: array[int]
     doc_flags: bytearray
     author_by_id: dict[int, str]
@@ -122,17 +127,30 @@ class _LoadedIndex:
     posting_shards: OrderedDict[int, bytes]
 
 
+_T = TypeVar("_T")
+
+
 def _unpack_u32_array(buf: bytes, offset: int, count: int) -> array[int]:
+    end = offset + count * 4
+    if offset < 0 or count < 0 or end > len(buf):
+        raise ValueError("二进制 u32 数组越界")
     arr = array("I")
-    arr.frombytes(buf[offset : offset + count * 4])
+    arr.frombytes(buf[offset:end])
     if arr.itemsize != 4:  # pragma: no cover
         arr = array("I", struct.unpack_from(f"<{count}I", buf, offset))
+    elif sys.byteorder != "little":  # pragma: no cover
+        arr.byteswap()
     return arr
 
 
 def _unpack_u16_array(buf: bytes, offset: int, count: int) -> array[int]:
+    end = offset + count * 2
+    if offset < 0 or count < 0 or end > len(buf):
+        raise ValueError("二进制 u16 数组越界")
     arr = array("H")
-    arr.frombytes(buf[offset : offset + count * 2])
+    arr.frombytes(buf[offset:end])
+    if sys.byteorder != "little":  # pragma: no cover
+        arr.byteswap()
     return arr
 
 
@@ -170,6 +188,8 @@ def parse_meta_shard_bytes(raw: bytes) -> tuple[_MetaShard, array[int], bytes]:
 
     pos = _align4(pos)
     pos += count * tag_word_count * 4
+    if pos + count > buf_len:
+        raise ValueError("ZMHm flags 越界")
     flags = buf[pos : pos + count]
     pos = _align4(pos + count)
 
@@ -178,14 +198,20 @@ def parse_meta_shard_bytes(raw: bytes) -> tuple[_MetaShard, array[int], bytes]:
         offs = _unpack_u32_array(buf, pos, item_count + 1)
         pos += (item_count + 1) * 4
         byte_len = offs[item_count] if item_count >= 0 else 0
+        if pos + byte_len > buf_len:
+            raise ValueError("ZMHm 字符串池越界")
         pool_bytes = buf[pos : pos + byte_len]
         pos = _align4(pos + byte_len)
         return offs, pool_bytes
 
     def _skip_pool(item_count: int) -> None:
         nonlocal pos
+        if pos + (item_count + 1) * 4 > buf_len:
+            raise ValueError("ZMHm 偏移表越界")
         last_off = struct.unpack_from("<I", buf, pos + item_count * 4)[0]
         pos += (item_count + 1) * 4
+        if pos + last_off > buf_len:
+            raise ValueError("ZMHm 跳过池越界")
         pos = _align4(pos + last_off)
 
     titles_offs, titles_pool = _read_pool(count)
@@ -233,6 +259,8 @@ def parse_authors_dict_bytes(raw: bytes) -> dict[int, str]:
     offs = _unpack_u32_array(buf, pos, count + 1)
     pos += (count + 1) * 4
     pool_len = offs[count]
+    if pos + pool_len > len(buf):
+        raise ValueError("ZMHa 字符串池越界")
     pool = memoryview(buf)[pos : pos + pool_len]
 
     mapping: dict[int, str] = {}
@@ -264,6 +292,8 @@ def parse_ngram_dict_bytes(raw: bytes) -> _NgramDict:
         return _NgramDict(version, n, keys, shard_ids, offsets, lengths, dfs)
 
     if version == 3:
+        if pos + count > len(buf):
+            raise ValueError("ZMHd 分片号表越界")
         raw_shards = buf[pos : pos + count]
         shard_ids = array("I", (b for b in raw_shards))
         pos = _align4(pos + count)
@@ -280,6 +310,8 @@ def parse_ngram_dict_bytes(raw: bytes) -> _NgramDict:
 def decode_postings(shard_buf: bytes, offset: int, length: int) -> list[int]:
     """解码倒排链差分 varint 文档序号（初始基准为 -1，与 `searchWorker.js` `Nt` 一致）。"""
     end = offset + length
+    if offset < 0 or length < 0 or end > len(shard_buf):
+        raise ValueError("倒排链偏移越界")
     pos = offset
     doc_idx = -1
     out: list[int] = []
@@ -287,15 +319,28 @@ def decode_postings(shard_buf: bytes, offset: int, length: int) -> list[int]:
         shift = 0
         delta = 0
         while True:
+            if pos >= end:
+                raise ValueError("倒排链 varint 越界")
             b = shard_buf[pos]
             pos += 1
             delta |= (b & 0x7F) << shift
             if (b & 0x80) == 0:
                 break
             shift += 7
+            if shift > 28:
+                raise ValueError("倒排链 varint 过长")
         doc_idx += delta
         out.append(doc_idx)
     return out
+
+
+def _validate_postings_shard_bytes(raw: bytes, expected_bytes: int | None = None) -> bytes:
+    if not raw and expected_bytes != 0:
+        raise ValueError("倒排索引分片内容为空")
+    head_lower = raw[:64].lstrip().lower()
+    if head_lower.startswith((b"<!doctype html", b"<html")):
+        raise ValueError("倒排索引分片响应为 HTML 错误页")
+    return raw
 
 
 class ZmhShadowSearchClient:
@@ -308,6 +353,7 @@ class ZmhShadowSearchClient:
         self._shard_lock = asyncio.Lock()
         self._loaded: _LoadedIndex | None = None
         self._last_access_ts: float = 0.0
+        self._active_searches: int = 0
 
     @property
     def is_index_loaded(self) -> bool:
@@ -325,7 +371,12 @@ class ZmhShadowSearchClient:
         nl = nl_vals[0] if nl_vals and nl_vals[0] in ("any", "only0", "only1") else None
         return origin, nl
 
-    async def _fetch_asset_cached(self, origin: str, asset_info: dict[str, Any]) -> bytes:
+    async def _fetch_asset_parsed(
+        self,
+        origin: str,
+        asset_info: dict[str, Any],
+        parser: Callable[[bytes], _T],
+    ) -> _T:
         sha256_hex = str(asset_info.get("sha256") or "").strip().lower()
         rel_path = str(asset_info.get("path") or "").lstrip("/")
         if not rel_path:
@@ -335,9 +386,10 @@ class ZmhShadowSearchClient:
             cache_file = self._cache_dir / f"{sha256_hex}.bin"
             if cache_file.exists():
                 try:
-                    return await asyncio.to_thread(self._read_and_touch_sync, cache_file)
+                    cached_bytes = await asyncio.to_thread(self._read_and_touch_sync, cache_file)
+                    return parser(cached_bytes)
                 except Exception:
-                    pass
+                    await asyncio.to_thread(self._unlink_quiet_sync, cache_file)
 
         last_err: Exception | None = None
         for attempt in range(3):
@@ -350,6 +402,7 @@ class ZmhShadowSearchClient:
                 )
                 if resp.status == 200:
                     decompressed = _maybe_gunzip(resp.body)
+                    parsed = parser(decompressed)
                     if sha256_hex:
                         raw_hash = hashlib.sha256(resp.body).hexdigest().lower()
                         dec_hash = hashlib.sha256(decompressed).hexdigest().lower()
@@ -360,7 +413,7 @@ class ZmhShadowSearchClient:
                         await asyncio.to_thread(
                             self._write_cache_file_sync, sha256_hex, decompressed
                         )
-                    return decompressed
+                    return parsed
                 last_err = RuntimeError(f"拉取再漫画索引分片失败 ({rel_path}): HTTP {resp.status}")
             except Exception as exc:
                 last_err = exc
@@ -369,6 +422,20 @@ class ZmhShadowSearchClient:
 
         assert last_err is not None
         raise last_err
+
+    async def _fetch_asset_cached(self, origin: str, asset_info: dict[str, Any]) -> bytes:
+        raw_exp = asset_info.get("bytes")
+        exp_bytes = int(raw_exp) if isinstance(raw_exp, int) else None
+        return await self._fetch_asset_parsed(
+            origin,
+            asset_info,
+            lambda b: _validate_postings_shard_bytes(b, exp_bytes),
+        )
+
+    @staticmethod
+    def _unlink_quiet_sync(path: Path) -> None:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
 
     @staticmethod
     def _read_and_touch_sync(path: Path) -> bytes:
@@ -382,18 +449,27 @@ class ZmhShadowSearchClient:
     def _write_cache_file_sync(self, sha256_hex: str, content: bytes) -> None:
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         target = self._cache_dir / f"{sha256_hex}.bin"
-        tmp = self._cache_dir / f"{sha256_hex}.bin.tmp"
+        tmp = self._cache_dir / f"{sha256_hex}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             tmp.write_bytes(content)
             os.replace(tmp, target)
         except BaseException:
             tmp.unlink(missing_ok=True)
 
-    def _prune_stale_cache_sync(self, valid_hashes: set[str]) -> None:
+    def _prune_stale_cache_sync(
+        self, valid_hashes: set[str], *, has_active_writes: bool = False
+    ) -> None:
         if not self._cache_dir.exists():
             return
+        now = time.time()
         for entry in list(self._cache_dir.iterdir()):
             if entry.suffix in (".tmp", ".part"):
+                if has_active_writes:
+                    try:
+                        if (now - entry.stat().st_mtime) < 60.0:
+                            continue
+                    except OSError:
+                        continue
                 entry.unlink(missing_ok=True)
             elif entry.suffix == ".bin" and entry.stem.lower() not in valid_hashes:
                 entry.unlink(missing_ok=True)
@@ -408,30 +484,39 @@ class ZmhShadowSearchClient:
     ) -> tuple[bool, int]:
         """执行内存索引空闲卸载与磁盘分片垃圾/过期清理，返回 `(是否释放内存索引, 清理磁盘文件数)`。"""
         evicted_ram = False
-        now_mono = time.monotonic()
-        if self._loaded is not None and (
-            not source_enabled or (now_mono - self._last_access_ts) >= idle_unload_sec
-        ):
-            async with self._index_lock:
-                if self._loaded is not None and (
-                    not source_enabled
-                    or (time.monotonic() - self._last_access_ts) >= idle_unload_sec
-                ):
-                    self._loaded.posting_shards.clear()
-                    self._loaded.meta_shards.clear()
-                    self._loaded.author_by_id.clear()
-                    self._loaded = None
-                    evicted_ram = True
-            if evicted_ram:
-                gc.collect()
-                logger.debug("再漫画离线索引因空闲超时已从内存卸载（保留本地分片按需秒级重载）。")
+        async with self._index_lock:
+            now_mono = time.monotonic()
+            is_busy = self._active_searches > 0
+            should_unload = not source_enabled or (
+                not is_busy and (now_mono - self._last_access_ts) >= idle_unload_sec
+            )
+            if self._loaded is not None and should_unload:
+                # 仅解除实例引用，不原地清空列表/字典，避免进行中的 search() 协程发生 IndexError
+                self._loaded = None
+                evicted_ram = True
 
-        removed_files = await asyncio.to_thread(
-            self._cleanup_disk_cache_sync,
-            disk_max_age_sec=disk_max_age_sec,
-            disk_max_bytes=disk_max_bytes,
-            wipe_all=not source_enabled,
-        )
+            if not is_busy:
+                async with self._shard_lock:
+                    removed_files = await asyncio.to_thread(
+                        self._cleanup_disk_cache_sync,
+                        disk_max_age_sec=disk_max_age_sec,
+                        disk_max_bytes=disk_max_bytes,
+                        wipe_all=not source_enabled,
+                        has_active_writes=False,
+                    )
+            else:
+                removed_files = await asyncio.to_thread(
+                    self._cleanup_disk_cache_sync,
+                    disk_max_age_sec=disk_max_age_sec,
+                    disk_max_bytes=disk_max_bytes,
+                    wipe_all=False,
+                    has_active_writes=True,
+                )
+
+        if evicted_ram:
+            gc.collect()
+            logger.debug("再漫画离线索引因空闲超时已从内存卸载（保留本地分片按需秒级重载）。")
+
         return evicted_ram, removed_files
 
     def _cleanup_disk_cache_sync(
@@ -440,6 +525,7 @@ class ZmhShadowSearchClient:
         disk_max_age_sec: float,
         disk_max_bytes: int,
         wipe_all: bool,
+        has_active_writes: bool = False,
     ) -> int:
         if not self._cache_dir.exists():
             return 0
@@ -458,6 +544,12 @@ class ZmhShadowSearchClient:
                 removed += 1
                 continue
             if entry.suffix != ".bin":
+                if has_active_writes:
+                    try:
+                        if (now - entry.stat().st_mtime) < 60.0:
+                            continue
+                    except OSError:
+                        continue
                 entry.unlink(missing_ok=True)
                 removed += 1
                 continue
@@ -559,44 +651,52 @@ class ZmhShadowSearchClient:
 
             sem = asyncio.Semaphore(4)
 
-            async def _dl(info: dict[str, Any]) -> bytes:
+            async def _dl_parsed(info: dict[str, Any], parser: Callable[[bytes], _T]) -> _T:
                 async with sem:
-                    return await self._fetch_asset_cached(origin, info)
+                    return await self._fetch_asset_parsed(origin, info, parser)
 
-            authors_raw, dict_raw = await asyncio.gather(
-                _dl(assets["authors"]),
-                _dl(assets["dict"]),
+            author_map, ngram_dict = await asyncio.gather(
+                _dl_parsed(assets["authors"], parse_authors_dict_bytes),
+                _dl_parsed(assets["dict"], parse_ngram_dict_bytes),
             )
-            author_map = parse_authors_dict_bytes(authors_raw)
-            del authors_raw
-            ngram_dict = parse_ngram_dict_bytes(dict_raw)
-            del dict_raw
 
-            # 流式逐批加载并解析 meta 分片，立即释放原始分片字节，避免 21 个原始分片与解析对象同时驻留峰值翻倍
+            # 并发校验并解析 meta 分片，避免损坏载荷写入缓存，且解析后不保留原始字节
             parsed_shards: list[_MetaShard] = []
+            shard_end_offsets: list[int] = []
             doc_ids = array("I")
             doc_flags = bytearray()
             meta_sep = " "
 
-            meta_raw_list = await asyncio.gather(*(_dl(m) for m in meta_assets))
-            for m_bytes in meta_raw_list:
-                sh, sh_ids, sh_flags = parse_meta_shard_bytes(m_bytes)
+            parsed_meta_list = await asyncio.gather(
+                *(_dl_parsed(m, parse_meta_shard_bytes) for m in meta_assets)
+            )
+            running_docs = 0
+            for sh, sh_ids, sh_flags in parsed_meta_list:
                 if sh.sep:
                     meta_sep = sh.sep
                 doc_ids.extend(sh_ids)
                 doc_flags.extend(sh_flags)
                 parsed_shards.append(sh)
-            del meta_raw_list
+                running_docs += sh.count
+                shard_end_offsets.append(running_docs)
+            del parsed_meta_list
 
-            await asyncio.to_thread(self._prune_stale_cache_sync, valid_hashes)
+            await asyncio.to_thread(
+                self._prune_stale_cache_sync,
+                valid_hashes,
+                has_active_writes=(self._active_searches > 1),
+            )
 
             self._loaded = _LoadedIndex(
                 origin=origin,
                 loaded_at=time.monotonic(),
                 total_count=len(doc_ids),
                 meta_sep=meta_sep,
-                meta_shard_docs=max(1, meta_shard_docs),
+                meta_shard_docs=max(
+                    1, parsed_shards[0].count if parsed_shards else meta_shard_docs
+                ),
                 meta_shards=parsed_shards,
+                shard_end_offsets=shard_end_offsets,
                 doc_ids=doc_ids,
                 doc_flags=doc_flags,
                 author_by_id=author_map,
@@ -641,10 +741,17 @@ class ZmhShadowSearchClient:
         return True
 
     @staticmethod
-    def _extract_doc_candidate(idx: _LoadedIndex, doc_pos: int) -> MangaCandidate:
-        shard_no = doc_pos // idx.meta_shard_docs
-        local_idx = doc_pos - shard_no * idx.meta_shard_docs
-        sh = idx.meta_shards[shard_no]
+    def _locate_doc_in_shards(idx: _LoadedIndex, doc_pos: int) -> tuple[_MetaShard, int]:
+        shard_no = bisect.bisect_right(idx.shard_end_offsets, doc_pos)
+        if shard_no >= len(idx.meta_shards):
+            raise IndexError(f"文档偏移越界: {doc_pos}")
+        base_pos = idx.shard_end_offsets[shard_no - 1] if shard_no > 0 else 0
+        local_idx = doc_pos - base_pos
+        return idx.meta_shards[shard_no], local_idx
+
+    @classmethod
+    def _extract_doc_candidate(cls, idx: _LoadedIndex, doc_pos: int) -> MangaCandidate:
+        sh, local_idx = cls._locate_doc_in_shards(idx, doc_pos)
 
         title = _decode_str_from_pool(memoryview(sh.titles_pool), sh.titles_offsets, local_idx)
         aliases_raw = _decode_str_from_pool(
@@ -688,88 +795,106 @@ class ZmhShadowSearchClient:
     ) -> list[MangaCandidate]:
         """在 `zmh.shadows.de5.net` 索引中检索漫画并返回高置信度候选列表。"""
         origin, _ = self.parse_site_url(site_url)
-        idx = await self._ensure_index(origin)
-        self._last_access_ts = time.monotonic()
+        self._active_searches += 1
+        try:
+            idx = await self._ensure_index(origin)
+            self._last_access_ts = time.monotonic()
 
-        raw_variants = [keyword.strip()]
-        simp_kw = to_simplified(keyword).strip()
-        if simp_kw and simp_kw not in raw_variants:
-            raw_variants.append(simp_kw)
+            raw_variants = [keyword.strip()]
+            simp_kw = to_simplified(keyword).strip()
+            if simp_kw and simp_kw not in raw_variants:
+                raw_variants.append(simp_kw)
 
-        recalled_docs: set[int] = set()
-        for variant in raw_variants:
-            tokens = [
-                _normalize_index_term(tok) for tok in variant.split() if _normalize_index_term(tok)
-            ]
-            if not tokens:
-                continue
+            recalled_docs: set[int] = set()
+            for variant in raw_variants:
+                tokens = [
+                    _normalize_index_term(tok)
+                    for tok in variant.split()
+                    if _normalize_index_term(tok)
+                ]
+                if not tokens:
+                    continue
 
-            short_tokens = [t for t in tokens if len(t) < idx.ngram_dict.n]
-            long_tokens = [t for t in tokens if len(t) >= idx.ngram_dict.n]
+                short_tokens = [t for t in tokens if len(t) < idx.ngram_dict.n]
+                long_tokens = [t for t in tokens if len(t) >= idx.ngram_dict.n]
 
-            if long_tokens:
-                all_dict_indices: list[list[int]] = []
-                for tok in long_tokens:
-                    grams = _extract_ngrams(tok, idx.ngram_dict.n)
-                    d_indices: list[int] = []
-                    for g in grams:
-                        key = _encode_bigram_key(g)
-                        if key is None:
+                if long_tokens:
+                    matched_tok_pairs: list[tuple[str, list[int]]] = []
+                    for tok in long_tokens:
+                        grams = _extract_ngrams(tok, idx.ngram_dict.n)
+                        d_indices: list[int] = []
+                        for g in grams:
+                            key = _encode_bigram_key(g)
+                            if key is None:
+                                continue
+                            pos = bisect.bisect_left(idx.ngram_dict.keys, key)
+                            if pos < len(idx.ngram_dict.keys) and idx.ngram_dict.keys[pos] == key:
+                                d_indices.append(pos)
+                        if d_indices:
+                            matched_tok_pairs.append((tok, d_indices))
+
+                    token_doc_sets: list[set[int]] = []
+                    for tok, d_indices in matched_tok_pairs:
+                        grams_count = max(1, len(_extract_ngrams(tok, idx.ngram_dict.n)))
+                        min_hits = min(len(d_indices), max(1, int((grams_count * 0.6) + 0.9999)))
+                        hit_counts: dict[int, int] = {}
+                        for di in d_indices:
+                            sid = idx.ngram_dict.shard_ids[di]
+                            shard_buf = await self._get_posting_shard(idx, sid)
+                            if shard_buf is None:
+                                continue
+                            off = idx.ngram_dict.offsets[di]
+                            ln = idx.ngram_dict.lengths[di]
+                            for doc_pos in decode_postings(shard_buf, off, ln):
+                                if 0 <= doc_pos < idx.total_count and self._doc_matches_need_login(
+                                    idx.doc_flags[doc_pos], need_login_filter
+                                ):
+                                    hit_counts[doc_pos] = hit_counts.get(doc_pos, 0) + 1
+                        matched_for_tok = {d for d, cnt in hit_counts.items() if cnt >= min_hits}
+                        token_doc_sets.append(matched_for_tok)
+
+                    if token_doc_sets:
+                        intersected = set.intersection(*token_doc_sets)
+                        recalled_docs.update(intersected)
+
+                if short_tokens and not long_tokens:
+                    for doc_pos in range(idx.total_count):
+                        if not self._doc_matches_need_login(
+                            idx.doc_flags[doc_pos], need_login_filter
+                        ):
                             continue
-                        pos = bisect.bisect_left(idx.ngram_dict.keys, key)
-                        if pos < len(idx.ngram_dict.keys) and idx.ngram_dict.keys[pos] == key:
-                            d_indices.append(pos)
-                    if d_indices:
-                        all_dict_indices.append(d_indices)
-
-                token_doc_sets: list[set[int]] = []
-                for tok, d_indices in zip(long_tokens, all_dict_indices, strict=False):
-                    grams_count = max(1, len(_extract_ngrams(tok, idx.ngram_dict.n)))
-                    min_hits = min(len(d_indices), max(1, int((grams_count * 0.6) + 0.9999)))
-                    hit_counts: dict[int, int] = {}
-                    for di in d_indices:
-                        sid = idx.ngram_dict.shard_ids[di]
-                        shard_buf = await self._get_posting_shard(idx, sid)
-                        if shard_buf is None:
+                        sh, local_idx = self._locate_doc_in_shards(idx, doc_pos)
+                        t_str = _decode_str_from_pool(
+                            memoryview(sh.titles_pool), sh.titles_offsets, local_idx
+                        )
+                        norm_title = _normalize_index_term(t_str)
+                        if all(st in norm_title for st in short_tokens):
+                            recalled_docs.add(doc_pos)
                             continue
-                        off = idx.ngram_dict.offsets[di]
-                        ln = idx.ngram_dict.lengths[di]
-                        for doc_pos in decode_postings(shard_buf, off, ln):
-                            if 0 <= doc_pos < idx.total_count and self._doc_matches_need_login(
-                                idx.doc_flags[doc_pos], need_login_filter
-                            ):
-                                hit_counts[doc_pos] = hit_counts.get(doc_pos, 0) + 1
-                    matched_for_tok = {d for d, cnt in hit_counts.items() if cnt >= min_hits}
-                    token_doc_sets.append(matched_for_tok)
+                        a_str = _decode_str_from_pool(
+                            memoryview(sh.aliases_pool), sh.aliases_offsets, local_idx
+                        )
+                        if a_str:
+                            norm_alias = _normalize_index_term(a_str)
+                            if all(st in norm_alias for st in short_tokens):
+                                recalled_docs.add(doc_pos)
 
-                if token_doc_sets:
-                    intersected = set.intersection(*token_doc_sets)
-                    recalled_docs.update(intersected)
+            scored: list[MangaCandidate] = []
+            for doc_pos in recalled_docs:
+                cand = self._extract_doc_candidate(idx, doc_pos)
+                extra_terms = [*cand.aliases, *cand.authors] if min_score < 0.35 else cand.aliases
+                cand.match_score = score_title_match(keyword, cand.title, extra_terms)
+                if cand.match_score >= min_score:
+                    scored.append(cand)
 
-            if short_tokens and not long_tokens:
-                target_char = short_tokens[0]
-                for doc_pos in range(idx.total_count):
-                    if not self._doc_matches_need_login(idx.doc_flags[doc_pos], need_login_filter):
-                        continue
-                    shard_no = doc_pos // idx.meta_shard_docs
-                    local_idx = doc_pos - shard_no * idx.meta_shard_docs
-                    sh = idx.meta_shards[shard_no]
-                    t_str = _decode_str_from_pool(
-                        memoryview(sh.titles_pool), sh.titles_offsets, local_idx
-                    )
-                    if target_char in _normalize_index_term(t_str):
-                        recalled_docs.add(doc_pos)
-
-        scored: list[MangaCandidate] = []
-        for doc_pos in recalled_docs:
-            cand = self._extract_doc_candidate(idx, doc_pos)
-            extra_terms = [*cand.aliases, *cand.authors] if min_score < 0.35 else cand.aliases
-            cand.match_score = score_title_match(keyword, cand.title, extra_terms)
-            if cand.match_score >= min_score:
-                scored.append(cand)
-
-        scored.sort(
-            key=lambda c: (round(c.match_score, 4), int(c.manga_id) if c.manga_id.isdigit() else 0),
-            reverse=True,
-        )
-        return scored[: max(1, limit)]
+            scored.sort(
+                key=lambda c: (
+                    round(c.match_score, 4),
+                    int(c.manga_id) if c.manga_id.isdigit() else 0,
+                ),
+                reverse=True,
+            )
+            return scored[: max(1, limit)]
+        finally:
+            self._active_searches = max(0, self._active_searches - 1)
+            self._last_access_ts = time.monotonic()

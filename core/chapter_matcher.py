@@ -119,9 +119,31 @@ _EXPLICIT_VOL_NUM_RE = re.compile(
     rf"(?:第\s*|vol\.?\s*|卷\s*)({_NUM_PAT})\s*(?:卷|册|冊|单行本)?",
     re.IGNORECASE,
 )
+_LEADING_VOL_PREFIX_RE = re.compile(
+    rf"^[\s【\[「『(（]*(?:(?:第\s*)?({_NUM_PAT})\s*[卷册冊]|vol\.?\s*(\d+(?:\.\d+)?)|卷\s*({_NUM_PAT}))(?:\b|[\s】\]」』)）:：·\-_]|$)",
+    re.IGNORECASE,
+)
+_PROLOGUE_SUBTITLE_RE = re.compile(r"^序[章话](?:[\s:：·\-—]+\S+)$")
 _CH_PREFIX_RE = re.compile(r"^(?:ch\.?|ep\.?|c)\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
 _PURE_NUM_RE = re.compile(r"^#?\s*(\d+(?:\.\d+)?)\s*$")
-_LEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)(?:\s+|[：:.\-_①②③④⑤(（]|$)")
+_LEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)(?:\s+|[：:.\-_①②③④⑤⑥⑦⑧⑨⑩(（]|$)")
+
+_CIRCLED_DIGITS: dict[str, int] = {
+    "①": 1,
+    "②": 2,
+    "③": 3,
+    "④": 4,
+    "⑤": 5,
+    "⑥": 6,
+    "⑦": 7,
+    "⑧": 8,
+    "⑨": 9,
+    "⑩": 10,
+}
+_CIRCLED_RE = re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]")
+_SOLE_CIRCLED_MAIN_RE = re.compile(
+    r"(?:第\s*[①②③④⑤⑥⑦⑧⑨⑩]\s*[话話回章集卷册冊]|^[①②③④⑤⑥⑦⑧⑨⑩]\s*[话話回章集卷册冊]?$)"
+)
 
 
 @dataclass(slots=True)
@@ -148,7 +170,7 @@ def _parse_num_token(token: str) -> float | None:
 
 def _extract_sub_order(simp_title: str) -> int:
     """提取同话拆分子序号（0=完整未拆分，1=前篇/上/①，2=中篇/中/②，3=后篇/下/③…）。"""
-    for idx, ch in enumerate(("①", "②", "③", "④", "⑤", "⑥"), start=1):
+    for ch, idx in _CIRCLED_DIGITS.items():
         if ch in simp_title:
             return idx
     if re.search(r"(?:前篇|(?<![a-z0-9])上篇|[(（\s]上[)）\s]?$)", simp_title):
@@ -163,29 +185,95 @@ def _extract_sub_order(simp_title: str) -> int:
     return 0
 
 
+def _normalize_with_circled_sub(raw_text: str) -> tuple[str, int]:
+    """在 NFKC 将 `①..⑩` 折叠为普通数字前提取子篇章序号，同时保护 `第①话` 等独立主序号。"""
+    text = (raw_text or "").strip()
+    if not text:
+        return "", 0
+    if _CIRCLED_RE.search(text) and not _SOLE_CIRCLED_MAIN_RE.search(text):
+        stripped_raw = _CIRCLED_RE.sub(" ", text)
+        simp_without = to_simplified(stripped_raw).strip()
+        if extract_number_from_text(simp_without) is not None:
+            circled_sub = next(
+                (_CIRCLED_DIGITS[ch] for ch in text if ch in _CIRCLED_DIGITS),
+                0,
+            )
+            text_sub = _extract_sub_order(simp_without)
+            return simp_without, (circled_sub or text_sub)
+    simp = to_simplified(text).strip()
+    return simp, _extract_sub_order(simp)
+
+
+def _has_chapter_remainder(rem: str) -> bool:
+    """判断剥离首部 `第X部/章/季/篇` 后，剩余部分是否确实包含章节号而非普通副标题（如 `唯一的光`）。"""
+    if not rem:
+        return False
+    return bool(
+        _PRIMARY_HUA_RE.search(rem)
+        or _SECONDARY_ZHANG_RE.search(rem)
+        or _CH_PREFIX_RE.match(rem)
+        or _PURE_NUM_RE.match(rem)
+        or _LEADING_NUM_RE.match(rem)
+        or parse_chinese_integer(rem) is not None
+    )
+
+
+def _extract_volume_number(text: str) -> float | None:
+    m_lead = _LEADING_VOL_PREFIX_RE.match(text)
+    if m_lead:
+        tok = m_lead.group(1) or m_lead.group(2) or m_lead.group(3) or ""
+        parsed = _parse_num_token(tok)
+        if parsed is not None:
+            return parsed
+    m_vol_unit = re.search(rf"(?:第\s*)?({_NUM_PAT})\s*[卷册冊]", text, re.IGNORECASE)
+    if m_vol_unit:
+        parsed = _parse_num_token(m_vol_unit.group(1))
+        if parsed is not None:
+            return parsed
+    m_vol = _EXPLICIT_VOL_NUM_RE.search(text)
+    if m_vol:
+        parsed = _parse_num_token(m_vol.group(1))
+        if parsed is not None:
+            return parsed
+    return extract_number_from_text(text)
+
+
 def analyze_chapter_meta(
     title: str,
     group_name: str = "",
     hint_kind: ChapterKind | None = None,
 ) -> ClassifiedChapterMeta:
     """深度解析章节标题与分组，准确提取种类、部/章前缀、真实话数及拆分子序。"""
-    simp_title = to_simplified(title).strip()
+    simp_title, sub_order = _normalize_with_circled_sub(title)
     simp_group = to_simplified(group_name).strip().lower()
     is_trial = "试看" in simp_title or "情报" in simp_title
-    sub_order = _extract_sub_order(simp_title)
+    is_vol_group = hint_kind == ChapterKind.VOLUME or any(
+        kw in simp_group for kw in _VOLUME_GROUP_KEYWORDS
+    )
+    is_spec_group = any(kw in simp_group for kw in _SPECIAL_GROUP_KEYWORDS)
 
     # 0. 序章 / 序话 优先归为第 0 话
     if simp_title in ("序章", "序话", "序", "第0话", "第00话", "0话", "00话"):
-        return ClassifiedChapterMeta(kind=ChapterKind.CHAPTER, number=0.0)
+        return ClassifiedChapterMeta(kind=ChapterKind.CHAPTER, number=0.0, sub_order=sub_order)
 
-    # 1. 区间合集（如 "45-54话的附加彩色插画"）或显式杂项/短篇/附录一律归入 SPECIAL
-    if _RANGE_CHAPTER_RE.search(simp_title):
-        return ClassifiedChapterMeta(kind=ChapterKind.SPECIAL, number=None, is_trial=is_trial)
-
+    # 1. 显式杂项/短篇/附录或区间合集（如 "45-54话的附加彩色插画"）一律归入 SPECIAL；
+    #    但排除以明确卷号开头的整卷标题（如 "第1卷 第1-8话"）。
     if any(kw in simp_title for kw in _EXTRA_OMAKE_KEYWORDS):
+        has_rng = bool(_RANGE_CHAPTER_RE.search(simp_title))
         return ClassifiedChapterMeta(
             kind=ChapterKind.SPECIAL,
-            number=extract_number_from_text(simp_title),
+            number=None if has_rng else extract_number_from_text(simp_title),
+            sub_order=sub_order,
+            is_trial=is_trial,
+        )
+
+    if _RANGE_CHAPTER_RE.search(simp_title) and not _LEADING_VOL_PREFIX_RE.match(simp_title):
+        return ClassifiedChapterMeta(kind=ChapterKind.SPECIAL, number=None, is_trial=is_trial)
+
+    if not is_vol_group and not is_spec_group and _PROLOGUE_SUBTITLE_RE.match(simp_title):
+        return ClassifiedChapterMeta(
+            kind=ChapterKind.CHAPTER,
+            number=0.0,
             sub_order=sub_order,
             is_trial=is_trial,
         )
@@ -198,26 +286,28 @@ def analyze_chapter_meta(
         remainder = simp_title[m_part.end() :].strip()
         # 只有当剩余部分还包含数字或“话/回/章/集”时，首部的“第X章/部”才是篇章前缀；
         # 若标题本身就是“第二章”或“第二章 王都风云”（无后续话数），则“第二章”本身就是章节号！
-        if remainder and (
-            _PRIMARY_HUA_RE.search(remainder)
-            or _PURE_NUM_RE.match(remainder)
-            or _LEADING_NUM_RE.match(remainder)
-        ):
+        if _has_chapter_remainder(remainder) or _LEADING_VOL_PREFIX_RE.match(remainder):
             parsed_part = _parse_num_token(m_part.group(1))
             if parsed_part is not None:
                 part_number = int(parsed_part)
                 work_body = remainder
+
+    # 2.5 若首部明确为卷号前缀（如 "第1卷 第1-8话" / "34卷" / "Vol.2"），优先归为 VOLUME，避免被副标题中的“8话”误判为单话
+    if _LEADING_VOL_PREFIX_RE.match(work_body):
+        return ClassifiedChapterMeta(
+            kind=ChapterKind.VOLUME,
+            number=_extract_volume_number(work_body),
+            part_number=part_number,
+            sub_order=sub_order,
+            is_trial=is_trial,
+        )
 
     # 3. 优先提取一级单位 "话 / 回"（彻底免疫 "第二章 13话" 把 2 当成话数的问题）
     m_hua = _PRIMARY_HUA_RE.search(work_body)
     if m_hua:
         num = _parse_num_token(m_hua.group(1))
         if num is not None:
-            kind = (
-                ChapterKind.SPECIAL
-                if any(kw in simp_group for kw in _SPECIAL_GROUP_KEYWORDS)
-                else ChapterKind.CHAPTER
-            )
+            kind = ChapterKind.SPECIAL if is_spec_group else ChapterKind.CHAPTER
             return ClassifiedChapterMeta(
                 kind=kind,
                 number=num,
@@ -234,13 +324,8 @@ def analyze_chapter_meta(
             re.IGNORECASE,
         )
     )
-    is_vol_group = hint_kind == ChapterKind.VOLUME or any(
-        kw in simp_group for kw in _VOLUME_GROUP_KEYWORDS
-    )
     if is_vol_title or is_vol_group:
-        m_vol_unit = re.search(rf"(?:第\s*)?({_NUM_PAT})\s*[卷册冊]", work_body, re.IGNORECASE)
-        m_vol = m_vol_unit or _EXPLICIT_VOL_NUM_RE.search(work_body)
-        num = _parse_num_token(m_vol.group(1)) if m_vol else extract_number_from_text(work_body)
+        num = _extract_volume_number(work_body)
         return ClassifiedChapterMeta(
             kind=ChapterKind.VOLUME,
             number=num,
@@ -305,7 +390,7 @@ def classify_chapter_meta(
 def parse_chapter_target(spec: str) -> ChapterTarget:
     """将用户输入的 `<第几话>` 字符串解析为结构化 `ChapterTarget`（含篇章号与子序号）。"""
     raw = (spec or "").strip()
-    simp = to_simplified(raw).strip()
+    simp, sub_raw = _normalize_with_circled_sub(raw)
     lower = simp.lower()
 
     if lower in _LATEST_KEYWORDS:
@@ -316,31 +401,21 @@ def parse_chapter_target(spec: str) -> ChapterTarget:
             normalized_text="最新话",
         )
 
-    if simp in ("序章", "序话", "序"):
+    target_sub: int | None = sub_raw if sub_raw > 0 else None
+
+    if simp in ("序章", "序话", "序") or (
+        not any(kw in simp for kw in _EXTRA_OMAKE_KEYWORDS) and _PROLOGUE_SUBTITLE_RE.match(simp)
+    ):
         return ChapterTarget(
             mode=TargetMode.CHAPTER,
             number=0.0,
+            sub_order=target_sub,
             raw_text=raw,
-            normalized_text=simp,
+            normalized_text="序章" if simp != "序" else simp,
         )
 
-    sub_raw = _extract_sub_order(simp)
-    target_sub: int | None = sub_raw if sub_raw > 0 else None
-
-    # 判断用户是否明确指定了“卷”
-    if any(tok in lower for tok in ("卷", "册", "单行本", "vol")):
-        num = extract_number_from_text(simp)
-        if num is not None:
-            return ChapterTarget(
-                mode=TargetMode.VOLUME,
-                number=num,
-                sub_order=target_sub,
-                raw_text=raw,
-                normalized_text=f"第{format_chapter_num(num)}卷",
-            )
-
-    # 判断用户是否指定了番外/特别篇/小剧场等特殊章节
-    if any(kw in simp for kw in ("番外", "特别", "外传", "小剧场", "短篇", "附录")):
+    # 判断用户是否指定了番外/特别篇/小剧场/特典等特殊章节（先于“卷”判定，避免“第01卷附录/08卷特典”误判为单行本整卷）
+    if any(kw in simp for kw in ("番外", "特别", "外传", "小剧场", "短篇", "附录", "特典")):
         num = extract_number_from_text(simp)
         return ChapterTarget(
             mode=TargetMode.SPECIAL,
@@ -350,21 +425,39 @@ def parse_chapter_target(spec: str) -> ChapterTarget:
             normalized_text=normalize_for_match(simp),
         )
 
-    # 检查是否带有 "第二部 / 第二章 / 第2季" 前缀 + 后续话数
+    # 检查是否带有 "第二部 / 第二章 / 第2季" 前缀 + 后续话数或卷数
     part_num: int | None = None
     body = simp
     m_part = _LEADING_PART_PREFIX_RE.match(simp)
     if m_part:
         rem = simp[m_part.end() :].strip()
-        if rem and (
-            _PRIMARY_HUA_RE.search(rem)
-            or _SECONDARY_ZHANG_RE.search(rem)
-            or extract_number_from_text(rem) is not None
-        ):
+        rem_has_vol = any(tok in rem.lower() for tok in ("卷", "册", "单行本", "vol")) and (
+            _extract_volume_number(rem) is not None
+        )
+        if _has_chapter_remainder(rem) or rem_has_vol:
             p_val = _parse_num_token(m_part.group(1))
             if p_val is not None:
                 part_num = int(p_val)
                 body = rem
+
+    # 判断用户是否明确指定了“卷”（若同时含“第X话”正篇单位且不以卷前缀开头，如“第01话 宿命之卷”，按单话处理）
+    body_lower = body.lower()
+    has_vol_kw = any(tok in body_lower for tok in ("卷", "册", "单行本", "vol"))
+    is_hua_with_vol_subtitle = bool(_PRIMARY_HUA_RE.search(body)) and not bool(
+        _LEADING_VOL_PREFIX_RE.match(body)
+    )
+    if has_vol_kw and not is_hua_with_vol_subtitle:
+        num = _extract_volume_number(body)
+        if num is not None:
+            part_prefix = f"第{part_num}部 " if part_num is not None else ""
+            return ChapterTarget(
+                mode=TargetMode.VOLUME,
+                number=num,
+                part_number=part_num,
+                sub_order=target_sub,
+                raw_text=raw,
+                normalized_text=f"{part_prefix}第{format_chapter_num(num)}卷",
+            )
 
     m_hua = _PRIMARY_HUA_RE.search(body)
     if m_hua:
@@ -458,12 +551,27 @@ def select_matching_chapter(
 
     # 2. 单行本整卷模式
     if target.mode == TargetMode.VOLUME and target.number is not None:
+
+        def _rank_volume(c: ChapterInfo) -> tuple[int, int, int, int]:
+            c_part, c_sub, c_trial = _effective_meta(c)
+            if target.part_number is None:
+                part_rank = 0 if (c_part is None or c_part == 1) else (10 + c_part)
+            else:
+                part_rank = 0 if c_part == target.part_number else 1
+            if target.sub_order is not None:
+                sub_rank = 0 if c_sub == target.sub_order else (10 + abs(c_sub - target.sub_order))
+            else:
+                sub_rank = c_sub
+            trial_rank = 1 if c_trial else 0
+            return (part_rank, sub_rank, trial_rank, c.order_index)
+
         vol_matches = [
             c
             for c in chapters
             if c.kind == ChapterKind.VOLUME and _num_equals(c.number, target.number)
         ]
         if vol_matches:
+            vol_matches.sort(key=_rank_volume)
             return vol_matches[0]
         title_vol_matches = [
             c
@@ -473,6 +581,7 @@ def select_matching_chapter(
             and _num_equals(c.number, target.number)
         ]
         if title_vol_matches:
+            title_vol_matches.sort(key=_rank_volume)
             return title_vol_matches[0]
 
     # 3. 常规单话模式（严格隔离卷/番外，精准区分第一部正篇与第二部/第二章）
@@ -524,10 +633,15 @@ def select_matching_chapter(
             chap_candidates.sort(key=_rank_chapter)
             return chap_candidates[0]
 
-        # 序章 (0话) 兼容标题为 "序章"/"序" 的章节
+        # 序章 (0话) 兼容标题为 "序章"/"序" 或 "序章 <副标题>" 的章节
         if _num_equals(target.number, 0.0) and target.part_number is None:
             for c in chapters:
-                if to_simplified(c.title).strip() in ("序章", "序话", "序"):
+                s_title = to_simplified(c.title).strip()
+                if s_title in ("序章", "序话", "序") or (
+                    c.kind != ChapterKind.VOLUME
+                    and not any(kw in s_title for kw in _EXTRA_OMAKE_KEYWORDS)
+                    and _PROLOGUE_SUBTITLE_RE.match(s_title)
+                ):
                     return c
 
     # 4. 特殊篇章 / 标题文本精确匹配兜底（如 "番外1", "短篇小剧场2", "特别篇"）
@@ -565,11 +679,32 @@ _BATCH_RANGE_SEG_RE = re.compile(
 _LIST_SEP_RE = re.compile(r"[,，、;；]+")
 
 
+def _is_valid_batch_list_segment(seg: str) -> bool:
+    s = seg.strip()
+    if not s:
+        return False
+    if _BATCH_RANGE_SEG_RE.match(s):
+        return True
+    if s in ("序", "序章", "序话"):
+        return True
+    return bool(
+        _has_chapter_remainder(s)
+        or _LEADING_VOL_PREFIX_RE.match(s)
+        or re.search(rf"(?:第\s*)?{_NUM_PAT}\s*[卷册冊]", s, re.IGNORECASE)
+        or _EXPLICIT_VOL_NUM_RE.search(s)
+    )
+
+
 def _strip_leading_part_for_batch(simp: str) -> tuple[int | None, str]:
     m_part = _LEADING_PART_PREFIX_RE.match(simp)
     if m_part:
         rem = simp[m_part.end() :].strip()
-        if rem and extract_number_from_text(rem) is not None:
+        if rem and (
+            _BATCH_RANGE_SEG_RE.match(rem)
+            or _LIST_SEP_RE.search(rem)
+            or _has_chapter_remainder(rem)
+            or _LEADING_VOL_PREFIX_RE.match(rem)
+        ):
             p_val = _parse_num_token(m_part.group(1))
             if p_val is not None:
                 return int(p_val), rem
@@ -578,14 +713,15 @@ def _strip_leading_part_for_batch(simp: str) -> tuple[int | None, str]:
 
 def is_batch_chapter_spec(spec: str) -> bool:
     """判断用户输入的话数描述是否为多话批量表达式（区间、逗号/顿号列表或最新N话）。"""
-    simp = to_simplified(spec or "").strip()
+    simp, _ = _normalize_with_circled_sub(spec or "")
     if not simp or simp.lower() in _LATEST_KEYWORDS:
         return False
     if _LATEST_N_RE.match(simp):
         return True
     _, body = _strip_leading_part_for_batch(simp)
     if _LIST_SEP_RE.search(body):
-        return True
+        segments = [s.strip() for s in _LIST_SEP_RE.split(body) if s.strip()]
+        return len(segments) >= 2 and all(_is_valid_batch_list_segment(s) for s in segments)
     return bool(_BATCH_RANGE_SEG_RE.match(body))
 
 
@@ -713,11 +849,30 @@ def select_matching_chapters_batch(
         return ordered_fallback[-count:]
 
     # 2. 检查是否为区间或多话列表（如 `1-5话`、`1,3,5话`、`第二部 1-3话`、`1-3卷`）
-    part_num, body = _strip_leading_part_for_batch(simp)
-    has_list_sep = bool(_LIST_SEP_RE.search(body))
-    m_whole_range = None if has_list_sep else _BATCH_RANGE_SEG_RE.match(body)
+    simp_batch, _ = _normalize_with_circled_sub(raw)
+    part_num, body = _strip_leading_part_for_batch(simp_batch)
+    raw_has_sep = bool(_LIST_SEP_RE.search(body))
 
-    if not has_list_sep and m_whole_range is None:
+    # 若完整请求串已精确命中某一单话标题（如含逗号/顿号的章节名 `"第1话 你好，世界"`），直接按单话返回
+    if raw_has_sep and chapters:
+        raw_norm = normalize_for_match(raw)
+        if raw_norm:
+            for c in chapters:
+                if normalize_for_match(c.title) == raw_norm:
+                    return [c]
+
+    segments = [s.strip() for s in _LIST_SEP_RE.split(body) if s.strip()] if raw_has_sep else []
+    if raw_has_sep and not segments:
+        raise CommandUsageError(f"无法解析批量话数「{raw}」")
+
+    is_valid_list = (
+        raw_has_sep
+        and len(segments) >= 2
+        and all(_is_valid_batch_list_segment(s) for s in segments)
+    )
+    m_whole_range = None if raw_has_sep else _BATCH_RANGE_SEG_RE.match(body)
+
+    if not is_valid_list and m_whole_range is None:
         # 常规单话模式，100% 保持原行为
         return [
             select_matching_chapter(chapters, parse_chapter_target(raw), manga_title=manga_title)
@@ -727,9 +882,8 @@ def select_matching_chapters_batch(
         raise ChapterNotFoundError(f"《{manga_title}》暂无可用章节列表")
 
     is_vol = any(tok in body.lower() for tok in ("卷", "册", "单行本", "vol"))
-    segments = [s.strip() for s in _LIST_SEP_RE.split(body) if s.strip()]
-    if not segments:
-        raise CommandUsageError(f"无法解析批量话数「{raw}」")
+    if not is_valid_list:
+        segments = [body]
 
     collected: list[ChapterInfo] = []
     seen_ids: set[str] = set()
@@ -747,14 +901,25 @@ def select_matching_chapters_batch(
                     f"请求的区间跨度过大（{format_chapter_num(lo)}~{format_chapter_num(hi)}），"
                     f"当前单次批量上限为 {limit} 话。"
                 )
-            seg_chaps = _expand_range_in_chapters(
-                chapters,
-                lo,
-                hi,
-                is_vol=is_vol,
-                part_num=part_num,
-                manga_title=manga_title,
-            )
+            try:
+                seg_chaps = _expand_range_in_chapters(
+                    chapters,
+                    lo,
+                    hi,
+                    is_vol=is_vol,
+                    part_num=part_num,
+                    manga_title=manga_title,
+                )
+            except ChapterNotFoundError:
+                if m_whole_range is not None:
+                    exact_norms = {
+                        normalize_for_match(raw),
+                        normalize_for_match(f"第{raw}"),
+                    } - {""}
+                    for c in chapters:
+                        if normalize_for_match(c.title) in exact_norms:
+                            return [c]
+                raise
             for ch in seg_chaps:
                 if ch.chapter_id not in seen_ids:
                     seen_ids.add(ch.chapter_id)

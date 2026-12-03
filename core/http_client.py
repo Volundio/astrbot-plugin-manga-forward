@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import os
@@ -74,6 +75,17 @@ def _extract_set_cookies(resp: aiohttp.ClientResponse) -> dict[str, str]:
     return extracted
 
 
+def _prepare_part_file_sync(dest_path: Path, part_path: Path) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        part_path.unlink(missing_ok=True)
+
+
+def _unlink_quiet_sync(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
 class AsyncHttpClient:
     """插件级共享异步 HTTP 会话管理器。"""
 
@@ -136,8 +148,9 @@ class AsyncHttpClient:
         max_bytes: int = 16 * 1024 * 1024,
         allow_ssl_Disable_retry: bool = False,
     ) -> HttpResponseData:
-        session = await self._get_session()
-        eff_timeout = aiohttp.ClientTimeout(total=timeout_sec or self._timeout_sec)
+        eff_timeout = aiohttp.ClientTimeout(
+            total=max(1.0, float(timeout_sec)) if timeout_sec is not None else self._timeout_sec
+        )
         merged_headers = {"User-Agent": DEFAULT_USER_AGENT}
         if headers:
             merged_headers.update(headers)
@@ -145,6 +158,7 @@ class AsyncHttpClient:
         async def _do_call(
             ssl_param: bool | None, *, force_close: bool = False
         ) -> HttpResponseData:
+            session = await self._get_session()
             req_headers = dict(merged_headers)
             if force_close:
                 req_headers["Connection"] = "close"
@@ -207,8 +221,7 @@ class AsyncHttpClient:
         max_bytes: int = 18 * 1024 * 1024,
     ) -> HttpStreamResult:
         """按 64KB 分块流式直写磁盘，并在遭遇 CDN 回源截断 (`ContentLengthError`) 时自动发起 HTTP 206 断点续传。"""
-        session = await self._get_session()
-        base_t = max(5.0, float(timeout_sec or self._timeout_sec))
+        base_t = max(5.0, float(timeout_sec if timeout_sec is not None else self._timeout_sec))
         eff_timeout = aiohttp.ClientTimeout(
             total=max(60.0, base_t * 3),
             sock_connect=min(15.0, base_t),
@@ -222,17 +235,19 @@ class AsyncHttpClient:
         allow_range_resume = upper_method == "GET" and json_body is None
         max_segments = 4 if allow_range_resume else 1
 
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
-        part_path.unlink(missing_ok=True)
+        await asyncio.to_thread(_prepare_part_file_sync, dest_path, part_path)
 
         head_buf = bytearray()
         total_written = 0
         expected_total: int | None = None
         last_headers: dict[str, str] = {}
+        did_range_mismatch_fallback = False
 
         try:
-            for seg_idx in range(max_segments):
+            seg_idx = 0
+            while seg_idx < max_segments:
+                session = await self._get_session()
                 req_headers = dict(base_headers)
                 if seg_idx > 0:
                     # 发生中途断流后强制新建干净 TCP 连接，若已有落盘字节则携带 Range 断点续传
@@ -240,6 +255,7 @@ class AsyncHttpClient:
                     if allow_range_resume and total_written > 0:
                         req_headers["Range"] = f"bytes={total_written}-"
 
+                current_is_encoded = False
                 try:
                     async with session.request(
                         upper_method,
@@ -251,18 +267,35 @@ class AsyncHttpClient:
                     ) as resp:
                         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                         last_headers = resp_headers
+                        content_enc = (resp_headers.get("content-encoding") or "").strip().lower()
+                        current_is_encoded = content_enc not in ("", "identity")
 
                         if resp.status == 206 and total_written > 0:
                             cr = resp_headers.get("content-range") or ""
-                            if not cr.startswith(f"bytes {total_written}-"):
-                                # 边缘节点返回了不匹配的 Range 偏移，安全回退为从头全量覆盖重写
+                            if current_is_encoded or not cr.startswith(f"bytes {total_written}-"):
+                                # 边缘节点返回了压缩流或不匹配的 Range 偏移，安全回退为从头全量覆盖重写
                                 total_written = 0
                                 head_buf.clear()
+                                expected_total = None
+                                if not did_range_mismatch_fallback:
+                                    did_range_mismatch_fallback = True
+                                else:
+                                    seg_idx += 1
                                 continue
+                            if expected_total is None and "/" in cr:
+                                total_part = cr.rsplit("/", 1)[-1].strip()
+                                if total_part.isdigit():
+                                    cr_total = int(total_part)
+                                    if cr_total > max_bytes:
+                                        raise ValueError(
+                                            f"远端声明文件体积超限 ({cr_total} > {max_bytes} bytes)"
+                                        )
+                                    expected_total = cr_total
                             open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
                         elif resp.status == 200:
+                            expected_total = None
                             cl_str = resp_headers.get("content-length") or ""
-                            if cl_str.isdigit():
+                            if not current_is_encoded and cl_str.isdigit():
                                 cl_val = int(cl_str)
                                 if cl_val > max_bytes:
                                     raise ValueError(
@@ -279,7 +312,7 @@ class AsyncHttpClient:
                                 if len(err_buf) >= 512:
                                     break
                             preview = bytes(err_buf[:256]).decode("utf-8", errors="replace")
-                            part_path.unlink(missing_ok=True)
+                            await asyncio.to_thread(_unlink_quiet_sync, part_path)
                             return HttpStreamResult(
                                 status=resp.status,
                                 headers=resp_headers,
@@ -322,15 +355,23 @@ class AsyncHttpClient:
                     aiohttp.ServerDisconnectedError,
                     asyncio.TimeoutError,
                 ):
+                    if current_is_encoded:
+                        total_written = 0
+                        head_buf.clear()
+                        expected_total = None
                     if seg_idx + 1 < max_segments:
-                        await asyncio.sleep(0.25 * (seg_idx + 1))
+                        seg_idx += 1
+                        await asyncio.sleep(0.25 * seg_idx)
                         continue
                     raise
         except BaseException:
-            part_path.unlink(missing_ok=True)
+            try:
+                await asyncio.to_thread(_unlink_quiet_sync, part_path)
+            except BaseException:
+                _unlink_quiet_sync(part_path)
             raise
 
-        part_path.unlink(missing_ok=True)
+        await asyncio.to_thread(_unlink_quiet_sync, part_path)
         raise aiohttp.ClientPayloadError(f"流式断点续传未能在上限轮次内完成: {url}")
 
     async def get(

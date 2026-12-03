@@ -74,31 +74,42 @@ def _is_timeout_exception(exc: BaseException) -> bool:
 async def send_wait_tip(event: AstrMessageEvent, text: str) -> int | None:
     """通过 OneBot API 发送解析等待提示并返回 `message_id` 以便完成后撤回。"""
     bot = getattr(event, "bot", None)
-    if bot is not None and hasattr(bot, "api"):
+    api = getattr(bot, "api", bot) if bot is not None else None
+    if api is not None and hasattr(api, "call_action"):
+        called = False
         try:
             group_id = str(event.get_group_id() or "").strip()
             params: dict[str, Any] = {
                 "message": [{"type": "text", "data": {"text": text}}],
             }
-            uin = resolve_bot_uin(event)
             raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
             if raw is not None and callable(getattr(raw, "get", None)) and raw.get("self_id"):
                 params["self_id"] = raw["self_id"]
 
             if group_id and group_id.isdigit():
                 params["group_id"] = int(group_id)
-                res = await bot.api.call_action("send_group_msg", **params)
+                called = True
+                res = await api.call_action("send_group_msg", **params)
             else:
                 sender = str(event.get_sender_id() or "").strip()
                 if sender.isdigit():
                     params["user_id"] = int(sender)
-                    res = await bot.api.call_action("send_private_msg", **params)
+                    called = True
+                    res = await api.call_action("send_private_msg", **params)
                 else:
                     res = None
-            if isinstance(res, dict) and res.get("message_id") is not None:
-                return int(res["message_id"])
-            _ = uin
+
+            if called:
+                if isinstance(res, dict) and res.get("message_id") is not None:
+                    raw_mid = res["message_id"]
+                    if not isinstance(raw_mid, bool):
+                        with contextlib.suppress(TypeError, ValueError):
+                            return int(raw_mid)
+                return None
         except Exception as exc:
+            if called and _is_timeout_exception(exc):
+                logger.debug(f"经 OneBot call_action 发送等待提示等待回包超时，跳过重复发送：{exc}")
+                return None
             logger.debug(f"经 OneBot call_action 发送等待提示失败，回退普通发送：{exc}")
 
     try:
@@ -676,6 +687,8 @@ def normalize_onebot_umo(
             f"不合法的会话标识「{umo}」，格式应为 <平台ID>:GroupMessage:<群号> 或 <平台ID>:FriendMessage:<QQ号>"
         )
     pf_part, mtype_part, sid_part = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    if not pf_part:
+        raise ValueError(f"不合法的会话标识「{umo}」，平台 ID 不能为空")
     if mtype_part not in ("GroupMessage", "FriendMessage"):
         raise ValueError(
             f"仅支持群聊 (GroupMessage) 或私聊 (FriendMessage)，不支持「{mtype_part}」"
@@ -931,5 +944,13 @@ async def send_expanded_search_forward(
         for src_id, lines in source_blocks
     ]
     if nodes:
-        await event.send(MessageChain(chain=[Comp.Nodes(nodes)]))
+        try:
+            await event.send(MessageChain(chain=[Comp.Nodes(nodes)]))
+        except Exception as exc:
+            if _is_timeout_exception(exc):
+                logger.warning(
+                    f"扩展搜索结果合并转发等待协议端回包超时，协议端后台继续上传中：{exc}"
+                )
+            else:
+                raise
     return flat_options

@@ -914,3 +914,507 @@ async def test_batch_multi_chapter_streaming_send_and_mid_batch_fallback(
         assert "第3话 〔批量 3/3〕" in headers[2] and "来源：再漫画" in headers[2]
     finally:
         await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_komiic_concurrent_402_cookie_refresh_without_false_abort(tmp_path: Path) -> None:
+    """DELIV-01: 验证并发下载遭遇初始波次多协程同时返回 HTTP 402 且重刷仅更新 Cookie 请求头（URL 不变）时，不会误触发 SourceQuotaError 中断。"""
+    from core.http_client import HttpStreamResult
+
+    page_total = 10
+    batch_refresh_calls = 0
+
+    class _KomiicBatchRefreshSource(_StubSource):
+        async def refresh_all_page_urls(
+            self, manga: MangaCandidate, chapter: ChapterInfo
+        ) -> list[PageSpec] | None:
+            nonlocal batch_refresh_calls
+            batch_refresh_calls += 1
+            return [
+                PageSpec(
+                    index=i,
+                    url=f"https://komiic.com/api/image/kid_{i + 1}",
+                    headers={"Cookie": "komiic-access-token=fresh_jwt"},
+                )
+                for i in range(page_total)
+            ]
+
+    class _KomiicSingleRefreshSource(_StubSource):
+        async def refresh_single_page_url(
+            self, manga: MangaCandidate, chapter: ChapterInfo, page_index: int
+        ) -> PageSpec | None:
+            return PageSpec(
+                index=page_index,
+                url=f"https://komiic.com/api/image/kid_{page_index + 1}",
+                headers={"Cookie": "komiic-access-token=fresh_jwt"},
+            )
+
+    class _KomiicStillExhaustedSource(_StubSource):
+        async def refresh_all_page_urls(
+            self, manga: MangaCandidate, chapter: ChapterInfo
+        ) -> list[PageSpec] | None:
+            return [
+                PageSpec(
+                    index=i,
+                    url=f"https://komiic.com/api/image/kid_{i + 1}",
+                    headers={"Cookie": "komiic-access-token=expired_still_402"},
+                )
+                for i in range(page_total)
+            ]
+
+    class _Auth402Http:
+        async def stream_to_file(
+            self,
+            method: str,
+            url: str,
+            dest_path: Path,
+            *,
+            headers: dict[str, str] | None = None,
+            **_: Any,
+        ) -> HttpStreamResult:
+            await asyncio.sleep(0.01)
+            cookie = (headers or {}).get("Cookie", "")
+            if "fresh_jwt" not in cookie:
+                return HttpStreamResult(status=402, headers={}, size_bytes=0, head_bytes=b"")
+            p_no = int(url.rsplit("_", 1)[-1])
+            payload = VALID_PNG_BYTES + f"KM_{p_no}".encode("ascii")
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(payload)
+            return HttpStreamResult(
+                status=200,
+                headers={},
+                size_bytes=len(payload),
+                head_bytes=payload[:32],
+            )
+
+    cand = MangaCandidate(source=SourceId.KOMIIC, manga_id="294", title="电锯人")
+    chap = ChapterInfo(chapter_id="c1", title="第 1 话", number=1.0)
+    stale_specs = [
+        PageSpec(
+            index=i,
+            url=f"https://komiic.com/api/image/kid_{i + 1}",
+            headers={"Cookie": "komiic-access-token=expired_jwt"},
+        )
+        for i in range(page_total)
+    ]
+
+    dl = ChapterImageDownloader(_Auth402Http())  # type: ignore[arg-type]
+
+    # 1. 整章重刷仅更新 Cookie（URL 完全相同）：并发 6 路同时命中 402 后仅重刷 1 次，10 页全部成功
+    pages_batch = await dl.download_chapter_pages(
+        source=_KomiicBatchRefreshSource(SourceId.KOMIIC, page_count=page_total),
+        manga=cand,
+        chapter=chap,
+        specs=stale_specs,
+        dest_dir=tmp_path / "km_batch",
+        concurrency=6,
+    )
+    assert batch_refresh_calls == 1
+    assert [p.index for p in pages_batch] == list(range(page_total))
+    assert all(p.local_path is not None and p.local_path.exists() for p in pages_batch)
+
+    # 2. 仅实现 refresh_single_page_url 的源：旧批次并发 402 同样不会误中断
+    pages_single = await dl.download_chapter_pages(
+        source=_KomiicSingleRefreshSource(SourceId.KOMIIC, page_count=page_total),
+        manga=cand,
+        chapter=chap,
+        specs=stale_specs,
+        dest_dir=tmp_path / "km_single",
+        concurrency=6,
+    )
+    assert all(p.local_path is not None and p.local_path.exists() for p in pages_single)
+
+    # 3. 重刷后仍返回 402：正常抛出 SourceQuotaError 触发跨源回退
+    with pytest.raises(SourceQuotaError):
+        await dl.download_chapter_pages(
+            source=_KomiicStillExhaustedSource(SourceId.KOMIIC, page_count=page_total),
+            manga=cand,
+            chapter=chap,
+            specs=stale_specs,
+            dest_dir=tmp_path / "km_exhausted",
+            concurrency=6,
+        )
+
+
+@pytest.mark.asyncio
+async def test_send_wait_tip_no_duplicate_spam_and_expanded_forward_timeout() -> None:
+    """DELIV-02: 验证 send_wait_tip 在无 message_id、非数字 message_id 或 WS 超时下绝不重复发送，并兼容直接暴露 call_action 的 bot。"""
+    from core.onebot_sender import recall_wait_tip, send_expanded_search_forward, send_wait_tip
+
+    class _TipEvent:
+        def __init__(
+            self,
+            *,
+            group_id: str = "654321",
+            sender_id: str = "111222",
+            direct_bot: bool = False,
+            action_res: Any = None,
+            action_exc: Exception | None = None,
+        ) -> None:
+            self._gid = group_id
+            self._sid = sender_id
+            self._res = action_res
+            self._exc = action_exc
+            self.actions: list[tuple[str, dict[str, Any]]] = []
+            self.sent_chains: list[Any] = []
+            self.message_obj = type("M", (), {"raw_message": {"self_id": 888888}})()
+            self.bot = self if direct_bot else type("B", (), {"api": self})()
+
+        def get_group_id(self) -> str:
+            return self._gid
+
+        def get_sender_id(self) -> str:
+            return self._sid
+
+        async def call_action(self, action: str, **params: Any) -> Any:
+            self.actions.append((action, params))
+            if self._exc is not None:
+                raise self._exc
+            return self._res
+
+        async def send(self, chain: Any) -> None:
+            self.sent_chains.append(chain)
+
+    # 1. call_action 成功但返回空字典或非数字 message_id：不触发 event.send 重复发送
+    ev_empty = _TipEvent(group_id="", action_res={})
+    assert await send_wait_tip(ev_empty, "请稍候") is None  # type: ignore[arg-type]
+    assert len(ev_empty.actions) == 1 and ev_empty.sent_chains == []
+
+    ev_bad_id = _TipEvent(action_res={"message_id": "non-int-id"})
+    assert await send_wait_tip(ev_bad_id, "请稍候") is None  # type: ignore[arg-type]
+    assert len(ev_bad_id.actions) == 1 and ev_bad_id.sent_chains == []
+
+    # 2. call_action 等待 WS 回包超时：跳过重复 event.send
+    ev_timeout = _TipEvent(action_exc=TimeoutError("WebSocket API call timeout"))
+    assert await send_wait_tip(ev_timeout, "请稍候") is None  # type: ignore[arg-type]
+    assert len(ev_timeout.actions) == 1 and ev_timeout.sent_chains == []
+
+    # 3. call_action 非超时错误或无合法数字目标 ID：正常回退 event.send
+    ev_err = _TipEvent(action_exc=RuntimeError("action unsupported"))
+    assert await send_wait_tip(ev_err, "请稍候") is None  # type: ignore[arg-type]
+    assert len(ev_err.sent_chains) == 1
+
+    ev_no_digit = _TipEvent(group_id="chan_abc", sender_id="usr_xyz", action_res={})
+    assert await send_wait_tip(ev_no_digit, "请稍候") is None  # type: ignore[arg-type]
+    assert ev_no_digit.actions == [] and len(ev_no_digit.sent_chains) == 1
+
+    # 4. bot 直接暴露 call_action（无 .api 子属性）：正常返回 message_id 并支持撤回
+    ev_direct = _TipEvent(direct_bot=True, action_res={"message_id": "888"})
+    mid = await send_wait_tip(ev_direct, "请稍候")  # type: ignore[arg-type]
+    assert mid == 888 and ev_direct.sent_chains == []
+    await recall_wait_tip(ev_direct, mid)  # type: ignore[arg-type]
+    assert [a[0] for a in ev_direct.actions] == ["send_group_msg", "delete_msg"]
+
+    # 5. send_expanded_search_forward 遇到 WS 回包超时时不抛异常中断选片
+    class _TimeoutSendEvent(_DummyEvent):
+        async def send(self, chain: Any) -> None:
+            raise TimeoutError("WebSocket API call timed out")
+
+    exp_ev = _TimeoutSendEvent("aiocqhttp", "6")
+    flat = await send_expanded_search_forward(
+        exp_ev,  # type: ignore[arg-type]
+        "电锯人",
+        [
+            (
+                SourceId.ZAIMANHUA,
+                [MangaCandidate(source=SourceId.ZAIMANHUA, manga_id="1", title="电锯人")],
+            )
+        ],
+        is_subscription=False,
+    )
+    assert len(flat) == 1 and flat[0].title == "电锯人"
+
+
+@pytest.mark.asyncio
+async def test_comment_renderer_invalid_html_renderer_output_falls_back_to_text(
+    tmp_path: Path,
+) -> None:
+    """DELIV-03: 验证 context.html_renderer 返回非图片错误文件或空路径时清理残留并触发 fallback_to_text。"""
+    bad_global_file = tmp_path / "astrbot_global_502.tmp"
+
+    class _CorruptHtmlRenderer:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        async def render_custom_template(
+            self,
+            tmpl_str: str,
+            tmpl_data: dict[str, Any],
+            return_url: bool = False,
+            options: dict[str, Any] | None = None,
+            endpoint: str | None = None,
+        ) -> str:
+            assert isinstance(tmpl_data["items"][0]["likes"], int)
+            if self.mode == "empty":
+                return ""
+            bad_global_file.write_bytes(b"<html>502 Bad Gateway</html>")
+            return str(bad_global_file)
+
+    for mode in ("corrupt_html", "empty"):
+        ctx = type("Ctx", (), {"html_renderer": _CorruptHtmlRenderer(mode)})()
+        cfg = {
+            "source_priority": ["zaimanhua"],
+            "comments": {"enable_comments": True, "fallback_to_text": True},
+        }
+        orch = MangaForwardOrchestrator(tmp_path, lambda _c=cfg: _c, context=ctx)
+        orch._downloader = ChapterImageDownloader(_DelayedImageHttp())  # type: ignore[arg-type]
+        orch._sources[SourceId.ZAIMANHUA] = _StubSource(
+            SourceId.ZAIMANHUA,
+            comments=[ChapterComment(content="神展开", author="读者X", likes="18")],  # type: ignore[arg-type]
+            page_count=2,
+        )
+        scope = TempDirManager(tmp_path / "temp").create_scope()
+        try:
+            bundle = await orch.resolve_and_download(
+                ParsedMangaCommand(manga_query="测试作品", chapter_spec="第1话"),
+                scope,
+            )
+            assert bundle.comment_image_paths == []
+            assert len(bundle.comments) == 1
+            assert not bad_global_file.exists()
+            assert not (scope.path / "zaimanhua_comments").exists()
+        finally:
+            await scope.cleanup()
+            await orch.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_max_chapter_bytes_strict_cap(tmp_path: Path) -> None:
+    """DELIV-04: 验证高并发流式下载下严格执行 max_chapter_bytes 累计上限，不发生 N * single_cap 超额写入。"""
+    from core.http_client import HttpStreamResult
+
+    each_size = 90 * 1024
+    chapter_cap = 220 * 1024  # 最多允许落盘 2 张 90KB 图片（180KB <= 220KB < 270KB）
+
+    class _Concurrent90KBHttp:
+        async def stream_to_file(
+            self,
+            method: str,
+            url: str,
+            dest_path: Path,
+            *,
+            max_bytes: int = 1024 * 1024,
+            **_: Any,
+        ) -> HttpStreamResult:
+            await asyncio.sleep(0.01)
+            payload = VALID_PNG_BYTES + b"X" * (each_size - len(VALID_PNG_BYTES))
+            if len(payload) > max_bytes:
+                raise ValueError("exceeded per_file_cap")
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(payload)
+            return HttpStreamResult(
+                status=200,
+                headers={},
+                size_bytes=len(payload),
+                head_bytes=payload[:32],
+            )
+
+    dl = ChapterImageDownloader(_Concurrent90KBHttp())  # type: ignore[arg-type]
+    src = _StubSource(SourceId.COPYMANGA, page_count=8)
+    cand = MangaCandidate(source=SourceId.COPYMANGA, manga_id="m1", title="测试容量")
+    chap = ChapterInfo(chapter_id="c1", title="第1话", number=1.0)
+    specs = await src.fetch_chapter_pages(cand, chap)
+    dest_dir = tmp_path / "capped_chap"
+
+    pages = await dl.download_chapter_pages(
+        source=src,
+        manga=cand,
+        chapter=chap,
+        specs=specs,
+        dest_dir=dest_dir,
+        concurrency=6,
+        max_single_image_bytes=120 * 1024,
+        max_chapter_bytes=chapter_cap,
+    )
+    ok_pages = [p for p in pages if p.local_path is not None]
+    assert 1 <= len(ok_pages) <= 2
+    assert sum(p.size_bytes for p in ok_pages) <= chapter_cap
+    assert list(dest_dir.glob("*.raw")) == []
+
+
+@pytest.mark.asyncio
+async def test_cross_source_fallback_preserves_special_and_multipart_volume(
+    tmp_path: Path,
+) -> None:
+    """DELIV-05: 验证跨源回退不会将带数字的番外误判为正篇第 N 话，也不会将带部号的整卷误解析为第 part 卷。"""
+
+    class _CatalogSource(_StubSource):
+        def __init__(self, source_id: SourceId, *, fail_pages: bool) -> None:
+            super().__init__(source_id, page_count=1)
+            self._fail_pages = fail_pages
+
+        async def fetch_chapters(self, manga: MangaCandidate) -> list[ChapterInfo]:
+            return [
+                ChapterInfo(chapter_id="ch2", title="第2话", number=2.0, kind=ChapterKind.CHAPTER),
+                ChapterInfo(chapter_id="sp2", title="番外2", number=2.0, kind=ChapterKind.SPECIAL),
+                ChapterInfo(chapter_id="vol2", title="第2卷", number=2.0, kind=ChapterKind.VOLUME),
+                ChapterInfo(chapter_id="vol5", title="第5卷", number=5.0, kind=ChapterKind.VOLUME),
+            ]
+
+        async def fetch_chapter_pages(
+            self, manga: MangaCandidate, chapter: ChapterInfo
+        ) -> list[PageSpec]:
+            if self._fail_pages:
+                raise SourceThrottleError("primary down")
+            return [PageSpec(index=0, url="https://img.example.com/1.png")]
+
+    raw_cfg = {
+        "source_priority": ["zaimanhua", "copymanga"],
+        "comments": {"enable_comments": False},
+    }
+    orch = MangaForwardOrchestrator(tmp_path, lambda: raw_cfg)
+    orch._downloader = ChapterImageDownloader(_DelayedImageHttp())  # type: ignore[arg-type]
+    orch._sources = {
+        SourceId.ZAIMANHUA: _CatalogSource(SourceId.ZAIMANHUA, fail_pages=True),
+        SourceId.COPYMANGA: _CatalogSource(SourceId.COPYMANGA, fail_pages=False),
+    }
+
+    cand = MangaCandidate(source=SourceId.ZAIMANHUA, manga_id="m1", title="测试番外与单行本")
+    scope = TempDirManager(tmp_path / "temp").create_scope()
+    try:
+        sp_bundle = await orch.download_chapter_for_push(
+            source_id=SourceId.ZAIMANHUA,
+            manga=cand,
+            chapter=ChapterInfo(
+                chapter_id="sp2", title="番外2", number=2.0, kind=ChapterKind.SPECIAL
+            ),
+            temp_scope=scope,
+            subdir_tag="push_sp2",
+        )
+        assert sp_bundle.source == SourceId.COPYMANGA
+        assert sp_bundle.chapter.chapter_id == "sp2"
+        assert sp_bundle.chapter.kind == ChapterKind.SPECIAL
+
+        vol_bundle = await orch.download_chapter_for_push(
+            source_id=SourceId.ZAIMANHUA,
+            manga=cand,
+            chapter=ChapterInfo(
+                chapter_id="vol5",
+                title="第2部 第5卷",
+                number=5.0,
+                part_number=2,
+                kind=ChapterKind.VOLUME,
+            ),
+            temp_scope=scope,
+            subdir_tag="push_vol5",
+        )
+        assert vol_bundle.source == SourceId.COPYMANGA
+        assert vol_bundle.chapter.chapter_id == "vol5"
+        assert vol_bundle.chapter.kind == ChapterKind.VOLUME
+    finally:
+        await scope.cleanup()
+        await orch.close()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_skips_fresh_tmp_files_and_gc_protects_live_scope(
+    tmp_path: Path,
+) -> None:
+    """DELIV-06 + CM-3: 验证后台巡检不误删正在原子写入的新鲜 .tmp/.tmp.* 文件，且 TempDirManager 实时保护并发新建作用域。"""
+    import os
+    import time
+
+    orch = MangaForwardOrchestrator(tmp_path, lambda: {"zaimanhua": {"enabled": False}})
+    try:
+        fresh_auth_tmp = tmp_path / "auth_state.json.tmp"
+        fresh_sub_tmp = tmp_path / "subscriptions.tmp.12345"
+        stale_auth_tmp = tmp_path / "orphan_auth.json.tmp"
+        stale_sub_tmp = tmp_path / "subscriptions.tmp.99999"
+        for f in (fresh_auth_tmp, fresh_sub_tmp, stale_auth_tmp, stale_sub_tmp):
+            f.write_text("{}", encoding="utf-8")
+        old_ts = time.time() - 120.0
+        os.utime(stale_auth_tmp, (old_ts, old_ts))
+        os.utime(stale_sub_tmp, (old_ts, old_ts))
+
+        _, removed = await orch.run_maintenance()
+        assert removed >= 2
+        assert fresh_auth_tmp.exists() and fresh_sub_tmp.exists()
+        assert not stale_auth_tmp.exists() and not stale_sub_tmp.exists()
+    finally:
+        await orch.close()
+
+    # 模拟 active_snapshot 截取为空后、_cleanup_sync 执行前并发创建了新 TempScope
+    mgr = TempDirManager(tmp_path / "temp_race")
+    live_scope = mgr.create_scope()
+    live_img = live_scope.subdir("zmh") / "0001.png"
+    live_img.write_bytes(VALID_PNG_BYTES)
+    try:
+        mgr._cleanup_sync(set(), True)
+        assert live_img.exists()
+        assert (tmp_path / "temp_race").exists()
+    finally:
+        await live_scope.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_comment_warning_redaction_umo_validation_and_limiter_multi_wakeup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DELIV-07: 验证吐槽警告脱敏、空平台 ID UMO 拦截及 BoundedTaskLimiter 扩容后多等待协程唤醒。"""
+    import core.orchestrator as orch_mod
+    from core.onebot_sender import normalize_onebot_umo
+    from core.orchestrator import BoundedTaskLimiter
+
+    with pytest.raises(ValueError, match="平台 ID"):
+        normalize_onebot_umo(None, raw_umo=":GroupMessage:123456")
+
+    logged_warnings: list[str] = []
+    monkeypatch.setattr(orch_mod.logger, "warning", lambda msg: logged_warnings.append(str(msg)))
+
+    raw_cfg = {
+        "source_priority": ["copymanga"],
+        "copymanga": {"token": "super_secret_copy_token"},
+        "comments": {
+            "enable_comments": True,
+            "t2i_endpoint": "http://127.0.0.1:9999",
+            "fallback_to_text": True,
+        },
+    }
+    orch = MangaForwardOrchestrator(tmp_path, lambda: raw_cfg)
+    orch._downloader = ChapterImageDownloader(_DelayedImageHttp())  # type: ignore[arg-type]
+    orch._sources[SourceId.COPYMANGA] = _StubSource(
+        SourceId.COPYMANGA,
+        comment_exc=RuntimeError("roasts failed with super_secret_copy_token"),
+        page_count=1,
+    )
+    scope = TempDirManager(tmp_path / "temp").create_scope()
+    try:
+        await orch.resolve_and_download(
+            ParsedMangaCommand(manga_query="测试脱敏", chapter_spec="第1话"),
+            scope,
+        )
+        assert any("***" in w and "super_secret_copy_token" not in w for w in logged_warnings)
+    finally:
+        await scope.cleanup()
+        await orch.close()
+
+    # 验证动态调大 max_concurrent 后释放锁可同时唤醒多个排队协程
+    limiter = BoundedTaskLimiter(max_concurrent=1, max_waiting=4)
+    hold_1 = asyncio.Event()
+    entered_1 = asyncio.Event()
+    hold_others = asyncio.Event()
+    active_peaks: list[int] = []
+
+    async def _t1() -> None:
+        async with limiter:
+            entered_1.set()
+            await hold_1.wait()
+
+    async def _waiter() -> None:
+        async with limiter:
+            active_peaks.append(limiter._active)
+            await hold_others.wait()
+
+    task1 = asyncio.create_task(_t1())
+    await entered_1.wait()
+    w1 = asyncio.create_task(_waiter())
+    w2 = asyncio.create_task(_waiter())
+    await asyncio.sleep(0.02)
+
+    limiter.update_limits(max_concurrent=3, max_waiting=4)
+    hold_1.set()
+    await asyncio.sleep(0.02)
+    # w1 与 w2 均已被同时唤醒进入执行态
+    assert limiter._active == 2
+    hold_others.set()
+    await asyncio.gather(task1, w1, w2)

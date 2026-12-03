@@ -277,3 +277,124 @@ async def test_zmh_shadow_idle_ram_unload_and_disk_cache_cleanup(tmp_path: Path)
     assert evicted_off is True
     assert client.is_index_loaded is False
     assert not tmp_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_zmh_shadow_concurrent_maintenance_and_search_no_crash(tmp_path: Path) -> None:
+    """验证搜索进行中触发后台维护不会清空活跃分片导致 IndexError，且保护写入中的临时文件 (SRC-03)。"""
+    import asyncio
+
+    routes = _build_synthetic_zmh_index()
+    shard_entered = asyncio.Event()
+    allow_shard_finish = asyncio.Event()
+
+    class _SlowShardHttp(_FakeShadowHttp):
+        async def get(self, url: str, **kwargs: Any) -> HttpResponseData:
+            if url.endswith("index0.bin"):
+                shard_entered.set()
+                await allow_shard_finish.wait()
+            return await super().get(url, **kwargs)
+
+    slow_http = _SlowShardHttp(routes)
+    client = ZmhShadowSearchClient(tmp_path, slow_http)  # type: ignore[arg-type]
+
+    search_task = asyncio.create_task(
+        client.search(
+            "电锯人",
+            site_url="https://zmh.shadows.de5.net/?needLogin=only1",
+            need_login_filter="any",
+        )
+    )
+    await shard_entered.wait()
+
+    # 活跃搜索期间新建的 .tmp 文件不得被后台维护误删，且 source_enabled=True 时不卸载活跃索引
+    in_flight_tmp = tmp_path / "writing.abc12345.tmp"
+    in_flight_tmp.write_bytes(b"partial")
+    evicted_busy, _ = await client.run_maintenance(idle_unload_sec=0.0, source_enabled=True)
+    assert evicted_busy is False
+    assert client.is_index_loaded is True
+    assert in_flight_tmp.exists()
+
+    # 即使中途禁用源站触发引用卸载，也不得原地清空在途 search 持有的 _LoadedIndex 结构
+    evicted_disable, _ = await client.run_maintenance(idle_unload_sec=0.0, source_enabled=False)
+    assert evicted_disable is True
+    assert client.is_index_loaded is False
+
+    allow_shard_finish.set()
+    results = await search_task
+    assert len(results) == 1
+    assert results[0].manga_id == "46598"
+    assert results[0].authors == ["藤本树"]
+
+
+@pytest.mark.asyncio
+async def test_zmh_shadow_multitoken_corrupt_cache_alias_and_bounds(tmp_path: Path) -> None:
+    """验证多词对齐、1字别名兜底、损坏缓存自动剔除重拉及二进制越界防护 (SRC-06)。"""
+    from core.sources.zmh_shadow_index import (
+        _unpack_u16_array,
+        _unpack_u32_array,
+        decode_postings,
+    )
+
+    routes = _build_synthetic_zmh_index()
+    manifest = json.loads(routes["https://zmh.shadows.de5.net/assets/manifest.json"].decode())
+    meta_sha = manifest["assets"]["metaShards"][0]["sha256"]
+    idx_url = f"https://zmh.shadows.de5.net/{manifest['assets']['indexShards'][0]['path']}"
+    valid_idx_wire = routes[idx_url]
+
+    # 1. 预置损坏的本地 .bin 缓存 + 首次倒排分片返回 HTML 挑战页，验证自动剔除并重试恢复
+    poisoned_cache = tmp_path / f"{meta_sha}.bin"
+    poisoned_cache.write_bytes(b"<!DOCTYPE html><html>bad gateway</html>")
+
+    idx_attempts = 0
+
+    class _FlakyShadowHttp(_FakeShadowHttp):
+        async def get(self, url: str, **kwargs: Any) -> HttpResponseData:
+            nonlocal idx_attempts
+            if url == idx_url:
+                idx_attempts += 1
+                if idx_attempts == 1:
+                    return HttpResponseData(
+                        status=200,
+                        headers={},
+                        cookies={},
+                        body=b"<!DOCTYPE html><html>challenge</html>",
+                        url=url,
+                    )
+            return await super().get(url, **kwargs)
+
+    http = _FlakyShadowHttp(routes)
+    client = ZmhShadowSearchClient(tmp_path, http)  # type: ignore[arg-type]
+
+    # 2. 多词检索：首词 "Volundio" 在词典中无命中，次词 "电锯人" 仍保持自身 token 阈值准确召回
+    res_multi = await client.search(
+        "Volundio 电锯人",
+        site_url="https://zmh.shadows.de5.net/?needLogin=only1",
+        need_login_filter="any",
+        min_score=0.20,
+    )
+    assert any(c.manga_id == "46598" for c in res_multi)
+    assert idx_attempts == 2
+    assert poisoned_cache.read_bytes()[:4] == b"ZMHm"
+
+    # 3. 1字短词检索支持扫描 aliases_pool（"链" 仅存在于别名 "链锯人"，标题为 "电锯人"）
+    res_alias_char = await client.search(
+        "链",
+        site_url="https://zmh.shadows.de5.net/?needLogin=only1",
+        need_login_filter="any",
+    )
+    assert any(c.manga_id == "46598" for c in res_alias_char)
+
+    # 4. 合法以 0x3c ('<') 开头的二进制 varint 倒排分片绝不被误判为 HTML (doc_idx = -1 + 60 = 59)
+    assert decode_postings(b"\x3c", 0, 1) == [59]
+    _ = valid_idx_wire
+
+    # 5. 截断/越界二进制数据安全抛出 ValueError
+    with pytest.raises(ValueError):
+        decode_postings(b"\x80", 0, 1)
+    with pytest.raises(ValueError):
+        decode_postings(b"\x01", 0, 5)
+    with pytest.raises(ValueError):
+        _unpack_u32_array(b"\x01\x02", 0, 1)
+    with pytest.raises(ValueError):
+        _unpack_u16_array(b"\x01", 0, 1)

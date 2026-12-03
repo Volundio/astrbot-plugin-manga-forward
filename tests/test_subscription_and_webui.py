@@ -931,3 +931,799 @@ async def test_show_more_merged_forward_3_sites_10_each_and_no_test_push_spam(
         assert len(ctx.sent_proactive) == 1
     finally:
         await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_sub1_staggered_watermarks_chronological_order_and_partial_failure_halt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 SUB-1/CM-2：多群错位水位严格按阅读正序合并推送、多话连更部分失败立即阻断该会话后续跳跃、锁定源隔离。"""
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "_resolve_plugin_data_dir", lambda: tmp_path)
+
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr("core.subscription_service.asyncio.sleep", _fast_sleep)
+
+    ctx = _FakeContext()
+    cfg: dict[str, Any] = {
+        "comments": {"enable_comments": False},
+        "delivery": {"send_wait_tip": False},
+        "subscription": {
+            "enabled": True,
+            "push_mode": "full_chapter",
+            "send_update_notice": False,
+        },
+    }
+    plugin = MangaForwardPlugin(context=ctx, config=cfg)  # type: ignore[arg-type]
+    stub_http = _StubImageAndT2IHttp()
+    dyn_zmh = _DynamicSubSource(SourceId.ZAIMANHUA)
+    dyn_copy = _DynamicSubSource(SourceId.COPYMANGA)
+    plugin._orchestrator._sources = {  # type: ignore[assignment]
+        SourceId.ZAIMANHUA: dyn_zmh,
+        SourceId.COPYMANGA: dyn_copy,
+        SourceId.KOMIIC: _DynamicSubSource(SourceId.KOMIIC),
+    }
+    plugin._orchestrator._downloader = ChapterImageDownloader(stub_http)  # type: ignore[arg-type]
+
+    umo_a = "qq_napcat:GroupMessage:777888"
+    umo_b = "qq_napcat:GroupMessage:888999"
+
+    await plugin.initialize()
+    try:
+        cand = MangaCandidate(SourceId.ZAIMANHUA, "47682", "黑暗集会")
+        sub_a, _, _ = await plugin._sub_service.add_subscription(
+            umo=umo_a,
+            session_label="群A",
+            query="黑暗集会",
+            preferred_candidate=cand,
+        )
+        sub_b, _, _ = await plugin._sub_service.add_subscription(
+            umo=umo_b,
+            session_label="群B",
+            query="黑暗集会",
+            preferred_candidate=cand,
+        )
+
+        # 构造错位水位：群A 停留在第 84 话，群B 在第 85 话，此时源站新增第 86 话
+        def _rewind_to_84(s: Any) -> None:
+            s.last_chapter_id = "c84"
+            s.last_chapter_title = "第84话"
+            s.last_chapter_number = 84.0
+            s.seen_chapter_ids = ["c84"]
+
+        await plugin._sub_store.mutate_subscription(sub_a.sub_id, _rewind_to_84)
+        dyn_zmh.chapters.append(
+            ChapterInfo(chapter_id="c86", title="第86话", number=86.0, kind=ChapterKind.CHAPTER)
+        )
+        dyn_zmh.fetch_pages_calls = 0
+
+        sum1 = await plugin._sub_service.poll_once()
+        assert sum1.updates_detected == 3  # 群A: 85, 86；群B: 86
+        assert sum1.pushed_success == 3
+        # 第85话下载1次 + 第86话跨群共享下载1次 = 共2次
+        assert dyn_zmh.fetch_pages_calls == 2
+
+        # 校验群A收到转发的顺序严格是 第85话 -> 第86话（绝不先发86再发85）
+        a_headers = [
+            chain.chain[0].nodes[0].content[0].text
+            for umo, chain in ctx.sent_proactive
+            if umo == umo_a and isinstance(chain.chain[0], Comp.Nodes)
+        ]
+        assert len(a_headers) == 2
+        assert "第85话" in a_headers[0] and "第86话" in a_headers[1]
+
+        # 校验群A与群B最终水位均为第86话（不会回退覆盖成第85话）
+        after_a = await plugin._sub_store.get_subscription(sub_a.sub_id)
+        after_b = await plugin._sub_store.get_subscription(sub_b.sub_id)
+        assert after_a is not None and after_a.last_chapter_number == 86.0
+        assert after_b is not None and after_b.last_chapter_number == 86.0
+
+        # 连更两话（87、88）：模拟群B仅在发送第87话时瞬时失败（第88话如果尝试则会成功）
+        ctx.sent_proactive.clear()
+        dyn_zmh.chapters.extend(
+            [
+                ChapterInfo(
+                    chapter_id="c87", title="第87话", number=87.0, kind=ChapterKind.CHAPTER
+                ),
+                ChapterInfo(
+                    chapter_id="c88", title="第88话", number=88.0, kind=ChapterKind.CHAPTER
+                ),
+            ]
+        )
+        orig_send = ctx.send_message
+        b_attempts = 0
+
+        async def _flaky_first_send_for_b(umo: str, chain: Any) -> bool:
+            nonlocal b_attempts
+            if umo == umo_b:
+                b_attempts += 1
+                if b_attempts == 1:
+                    raise RuntimeError("transient napcat disconnect on c87")
+            return await orig_send(umo, chain)
+
+        ctx.send_message = _flaky_first_send_for_b  # type: ignore[method-assign]
+        sum2 = await plugin._sub_service.poll_once()
+        assert sum2.pushed_success == 2  # 群A 成功收到 87、88
+        assert sum2.pushed_failed == 1  # 群B 在 87 失败后立即停止尝试 88
+        assert b_attempts == 1
+
+        sub_a_after_burst = await plugin._sub_store.get_subscription(sub_a.sub_id)
+        sub_b_after_burst = await plugin._sub_store.get_subscription(sub_b.sub_id)
+        assert sub_a_after_burst is not None and sub_a_after_burst.last_chapter_number == 88.0
+        # 群B 水位必须保留在 86.0，绝不跳过 87 推进到 88！
+        assert sub_b_after_burst is not None and sub_b_after_burst.last_chapter_number == 86.0
+
+        # 恢复正常后下一轮巡检：群B 按序补齐 87 -> 88
+        ctx.send_message = orig_send  # type: ignore[method-assign]
+        ctx.sent_proactive.clear()
+        sum3 = await plugin._sub_service.poll_once()
+        assert sum3.pushed_success == 2 and sum3.pushed_failed == 0
+        b_catchup_headers = [
+            chain.chain[0].nodes[0].content[0].text
+            for umo, chain in ctx.sent_proactive
+            if umo == umo_b and isinstance(chain.chain[0], Comp.Nodes)
+        ]
+        assert len(b_catchup_headers) == 2
+        assert "第87话" in b_catchup_headers[0] and "第88话" in b_catchup_headers[1]
+        sub_b_recovered = await plugin._sub_store.get_subscription(sub_b.sub_id)
+        assert sub_b_recovered is not None and sub_b_recovered.last_chapter_number == 88.0
+
+        # 验证 pinned_source 订阅在主源故障且同组非锁定订阅跨源回退时记录主源错误且不越界推送异源
+        await plugin._sub_store.mutate_subscription(
+            sub_b.sub_id, lambda s: setattr(s, "pinned_source", True)
+        )
+        dyn_zmh.fail_fetch = True
+        dyn_copy.chapters = list(dyn_zmh.chapters) + [
+            ChapterInfo(chapter_id="cp89", title="第89话", number=89.0, kind=ChapterKind.CHAPTER)
+        ]
+        sum4 = await plugin._sub_service.poll_once()
+        assert sum4.pushed_success == 1  # 仅未锁源的群A经拷贝漫画回退收到第89话
+        sub_b_pinned = await plugin._sub_store.get_subscription(sub_b.sub_id)
+        assert sub_b_pinned is not None
+        assert sub_b_pinned.last_chapter_number == 88.0
+        assert "source temporary outage" in sub_b_pinned.last_error
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_sub2_descending_chapters_seen_ids_and_reset_to_latest_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 SUB-2：再漫画倒序目录取最新章节进入 seen_chapter_ids、reset_to_latest 无正篇时不清空原水位。"""
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "_resolve_plugin_data_dir", lambda: tmp_path)
+    ctx = _FakeContext()
+    plugin = MangaForwardPlugin(context=ctx, config={"comments": {"enable_comments": False}})  # type: ignore[arg-type]
+    dyn_zmh = _DynamicSubSource(SourceId.ZAIMANHUA)
+    # 模拟再漫画倒序返回无数字短篇合集 ep100 .. ep1（最新在最前）
+    dyn_zmh.chapters = [
+        ChapterInfo(
+            chapter_id=f"ep_{n}",
+            title=f"日常篇·其{n}百景" if False else f"短篇故事_{n}",
+            number=None,
+            kind=ChapterKind.SPECIAL,
+            updated_at=1700000000 + n * 10,
+            order_index=n,
+        )
+        for n in range(100, 0, -1)
+    ]
+    plugin._orchestrator._sources = {  # type: ignore[assignment]
+        SourceId.ZAIMANHUA: dyn_zmh,
+        SourceId.COPYMANGA: _DynamicSubSource(SourceId.COPYMANGA),
+        SourceId.KOMIIC: _DynamicSubSource(SourceId.KOMIIC),
+    }
+
+    await plugin.initialize()
+    try:
+        saved, created, _ = await plugin._sub_service.add_subscription(
+            umo="qq_napcat:GroupMessage:777888",
+            session_label="测试群",
+            query="黑暗集会",
+            preferred_candidate=MangaCandidate(SourceId.ZAIMANHUA, "47682", "黑暗集会"),
+        )
+        assert created is True
+        assert saved.last_chapter_id == "ep_100"
+        # seen_chapter_ids 必须保留最近的 ep_21..ep_100，而非列表尾部的旧章节 ep_1..ep_20
+        assert "ep_95" in saved.seen_chapter_ids
+        assert "ep_1" not in saved.seen_chapter_ids
+
+        # 模拟源站修订旧话 ep_95 导致其 updated_at 变大：因已在 seen_chapter_ids 中，绝不误判为新话刷屏
+        for ch in dyn_zmh.chapters:
+            if ch.chapter_id == "ep_95":
+                ch.updated_at = 1999999999
+        poll_res = await plugin._sub_service.poll_once()
+        assert poll_res.updates_detected == 0
+
+        # 验证 reset_to_latest：当源站目录临时仅剩试看章节 (pick_latest_subscription_chapter -> None) 时，不抹除已有水位
+        dyn_zmh.chapters = [
+            ChapterInfo(
+                chapter_id="trial_only",
+                title="新连载试看情报",
+                number=1.0,
+                is_trial=True,
+                kind=ChapterKind.CHAPTER,
+            )
+        ]
+        updated = await plugin._sub_service.update_subscription(saved.sub_id, reset_to_latest=True)
+        assert updated.last_chapter_id == "ep_100"
+        assert "trial_only" in updated.seen_chapter_ids
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_sub4_store_malformed_json_recovery_corrupt_backup_and_clear_history(
+    tmp_path: Path,
+) -> None:
+    """验证 SUB-4：单条坏记录容错、损坏 JSON 自动备份自愈、取消协程下原子写无泄漏、clear_history 精确过滤。"""
+    from core.subscription_store import PushHistoryRecord, SubscriptionEntry, SubscriptionStore
+
+    # 1. 含脏字段/字符串布尔/NaN 与损坏单条记录的 JSON 恢复
+    mixed_path = tmp_path / "subscriptions.json"
+    mixed_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "next_sub_id": "invalid_num",
+                "next_history_id": None,
+                "subscriptions": [
+                    {
+                        "sub_id": "3",
+                        "umo": "qq_napcat:GroupMessage:777888",
+                        "manga_id": "47682",
+                        "manga_title": "黑暗集会",
+                        "enabled": "false",
+                        "pinned_source": "true",
+                        "last_chapter_number": "NaN",
+                        "created_at": "1700000000.5",
+                    },
+                    {
+                        "sub_id": 0,
+                        "umo": "",
+                        "manga_id": "",
+                    },
+                ],
+                "push_history": [
+                    {
+                        "history_id": "5",
+                        "sub_id": 3,
+                        "umo": "qq_napcat:GroupMessage:777888",
+                        "manga_title": "黑暗集会",
+                        "chapter_title": "第85话",
+                        "status": "success",
+                        "timestamp": "bad_ts",
+                    },
+                    {
+                        "history_id": 6,
+                        "sub_id": 3,
+                        "umo": "qq_napcat:GroupMessage:777888",
+                        "manga_title": "黑暗集会",
+                        "chapter_title": "第86话",
+                        "status": "failed",
+                        "timestamp": 1700000100,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    store = SubscriptionStore(mixed_path)
+    subs = await store.list_subscriptions()
+    assert len(subs) == 1
+    assert subs[0].sub_id == 3
+    assert subs[0].enabled is False
+    assert subs[0].pinned_source is True
+    assert subs[0].last_chapter_number is None
+    assert subs[0].created_at == 1700000000
+
+    hist = await store.list_history()
+    assert len(hist) == 2
+
+    # 2. clear_history: status="success" 仅清理成功记录，绝不误删失败记录；非法状态抛 ValueError
+    removed_ok = await store.clear_history(status="success")
+    assert removed_ok == 1
+    remaining_hist = await store.list_history()
+    assert len(remaining_hist) == 1 and remaining_hist[0].status == "failed"
+    with pytest.raises(ValueError):
+        await store.clear_history(status="typo_status")
+
+    # 3. 损坏 JSON 自动生成 .corrupt.*.bak 备份并安全恢复
+    corrupt_path = tmp_path / "corrupt_subs.json"
+    corrupt_path.write_text("{broken json", encoding="utf-8")
+    corrupt_store = SubscriptionStore(corrupt_path)
+    assert await corrupt_store.list_subscriptions() == []
+    baks = list(tmp_path.glob("corrupt_subs.json.corrupt.*.bak"))
+    assert len(baks) == 1 and baks[0].read_text(encoding="utf-8") == "{broken json"
+
+    # 4. 并发保存与取消安全：无残留 .tmp 文件且 JSON 完整可读
+    saved_entry, _ = await corrupt_store.upsert_subscription(
+        SubscriptionEntry(
+            sub_id=0,
+            umo="qq_napcat:GroupMessage:777888",
+            session_label="群聊",
+            manga_query="电锯人",
+            manga_title="电锯人",
+            source="zaimanhua",
+            manga_id="101",
+            seen_chapter_ids=["c1", "c2"],
+        )
+    )
+    await corrupt_store.add_history(
+        PushHistoryRecord(
+            history_id=0,
+            sub_id=saved_entry.sub_id,
+            umo=saved_entry.umo,
+            session_label="群聊",
+            bot_self_id="22334455",
+            manga_title="电锯人",
+            source="zaimanhua",
+            manga_id="101",
+            chapter_id="c2",
+            chapter_title="第2话",
+        )
+    )
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+@pytest.mark.asyncio
+async def test_sub5_and_sub9_retry_multi_part_watermark_and_unsub_disambiguation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 SUB-5 多部漫画历史重试不倒挂水位/不污染异源 chapter_id，以及 SUB-9 退订精确优先与纯数字书名支持。"""
+    import main as main_mod
+    from core.subscription_store import PushHistoryRecord, SubscriptionEntry
+
+    monkeypatch.setattr(main_mod, "_resolve_plugin_data_dir", lambda: tmp_path)
+    ctx = _FakeContext()
+    plugin = MangaForwardPlugin(context=ctx, config={"comments": {"enable_comments": False}})  # type: ignore[arg-type]
+    stub_http = _StubImageAndT2IHttp()
+    dyn_zmh = _DynamicSubSource(SourceId.ZAIMANHUA)
+    dyn_zmh.chapters = [
+        ChapterInfo(
+            chapter_id="p1_50",
+            title="第一部 第50话",
+            number=50.0,
+            part_number=1,
+            kind=ChapterKind.CHAPTER,
+        ),
+        ChapterInfo(
+            chapter_id="p2_15",
+            title="第二部 第15话",
+            number=15.0,
+            part_number=2,
+            kind=ChapterKind.CHAPTER,
+        ),
+    ]
+    dyn_copy = _DynamicSubSource(SourceId.COPYMANGA)
+    dyn_copy.chapters = [
+        ChapterInfo(
+            chapter_id="copy_uuid_p2_16",
+            title="第二部 第16话",
+            number=16.0,
+            part_number=2,
+            kind=ChapterKind.CHAPTER,
+        )
+    ]
+    plugin._orchestrator._sources = {  # type: ignore[assignment]
+        SourceId.ZAIMANHUA: dyn_zmh,
+        SourceId.COPYMANGA: dyn_copy,
+        SourceId.KOMIIC: _DynamicSubSource(SourceId.KOMIIC),
+    }
+    plugin._orchestrator._downloader = ChapterImageDownloader(stub_http)  # type: ignore[arg-type]
+
+    umo = "qq_napcat:GroupMessage:777888"
+    await plugin.initialize()
+    try:
+        sub_p2, _ = await plugin._sub_store.upsert_subscription(
+            SubscriptionEntry(
+                sub_id=0,
+                umo=umo,
+                session_label="群聊",
+                manga_query="电锯人",
+                manga_title="电锯人",
+                source="zaimanhua",
+                manga_id="57069",
+                last_chapter_id="p2_15",
+                last_chapter_title="第二部 第15话",
+                last_chapter_number=15.0,
+                last_part_number=2,
+                seen_chapter_ids=["p2_15"],
+                last_error="previous error",
+                consecutive_failures=2,
+            )
+        )
+        # 重试第一部第50话（虽然 50.0 > 15.0，但 part=1 < part=2，水位严禁倒退回第一部）
+        old_hist = await plugin._sub_store.add_history(
+            PushHistoryRecord(
+                history_id=0,
+                sub_id=sub_p2.sub_id,
+                umo=umo,
+                session_label="群聊",
+                bot_self_id="22334455",
+                manga_title="电锯人",
+                source="zaimanhua",
+                manga_id="57069",
+                chapter_id="p1_50",
+                chapter_title="第一部 第50话",
+                push_mode="text_only",
+                status="failed",
+            )
+        )
+        await plugin._sub_service.retry_history_record(old_hist.history_id)
+        reloaded = await plugin._sub_store.get_subscription(sub_p2.sub_id)
+        assert reloaded is not None
+        assert reloaded.last_error == "" and reloaded.consecutive_failures == 0
+        assert reloaded.last_part_number == 2 and reloaded.last_chapter_number == 15.0
+        assert reloaded.last_chapter_id == "p2_15"
+
+        # 重试异源（拷贝漫画）的第二部第16话：数字水位推进到 16.0，但 last_chapter_id 保持再漫画 ID 不被异源 UUID 污染
+        cross_hist = await plugin._sub_store.add_history(
+            PushHistoryRecord(
+                history_id=0,
+                sub_id=sub_p2.sub_id,
+                umo=umo,
+                session_label="群聊",
+                bot_self_id="22334455",
+                manga_title="电锯人",
+                source="copymanga",
+                manga_id="dianjuren",
+                chapter_id="copy_uuid_p2_16",
+                chapter_title="第二部 第16话",
+                push_mode="text_only",
+                status="failed",
+            )
+        )
+        await plugin._sub_service.retry_history_record(cross_hist.history_id)
+        reloaded2 = await plugin._sub_store.get_subscription(sub_p2.sub_id)
+        assert reloaded2 is not None
+        assert reloaded2.last_part_number == 2 and reloaded2.last_chapter_number == 16.0
+        assert reloaded2.last_chapter_id == "p2_15"
+        assert "copy_uuid_p2_16" not in reloaded2.seen_chapter_ids
+
+        # SUB-9：同时存在《电锯人》与《电锯人 第二部》时，退订「电锯人」仅删除精确匹配的《电锯人》
+        sub_seq, _ = await plugin._sub_store.upsert_subscription(
+            SubscriptionEntry(
+                sub_id=0,
+                umo=umo,
+                session_label="群聊",
+                manga_query="电锯人 第二部",
+                manga_title="电锯人 第二部",
+                source="zaimanhua",
+                manga_id="57070",
+            )
+        )
+        sub_frieren, _ = await plugin._sub_store.upsert_subscription(
+            SubscriptionEntry(
+                sub_id=0,
+                umo=umo,
+                session_label="群聊",
+                manga_query="葬送的芙莉莲",
+                manga_title="葬送的芙莉莲",
+                source="zaimanhua",
+                manga_id="57071",
+            )
+        )
+        sub_86, _ = await plugin._sub_store.upsert_subscription(
+            SubscriptionEntry(
+                sub_id=0,
+                umo=umo,
+                session_label="群聊",
+                manga_query="86",
+                manga_title="86",
+                source="zaimanhua",
+                manga_id="57086",
+            )
+        )
+
+        removed_exact = await plugin._sub_service.unsubscribe_by_query("电锯人", umo_scope=umo)
+        assert [r.sub_id for r in removed_exact] == [sub_p2.sub_id]
+        assert await plugin._sub_store.get_subscription(sub_seq.sub_id) is not None
+
+        # 无精确同名时，子串退订（如「芙莉莲」->《葬送的芙莉莲》）照常生效
+        removed_sub = await plugin._sub_service.unsubscribe_by_query("芙莉莲", umo_scope=umo)
+        assert [r.sub_id for r in removed_sub] == [sub_frieren.sub_id]
+
+        # 带 # 的不存在编号不误删纯数字书名；不带 # 的「86」在无 #86 编号时精确匹配《86》
+        assert await plugin._sub_service.unsubscribe_by_query("#86", umo_scope=umo) == []
+        removed_num_title = await plugin._sub_service.unsubscribe_by_query("86", umo_scope=umo)
+        assert [r.sub_id for r in removed_num_title] == [sub_86.sub_id]
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_sub3_sub6_sub7_sub8_web_api_validation_candidate_meta_and_xss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 SUB-3/6/7/8 与 CM-4：零误杀400规则、候选元数据透传、日志脱敏、热重载路由隔离与前端 safeHttpUrl 防 XSS。"""
+    import shutil
+    import subprocess
+
+    import main as main_mod
+    from core.web_api import SubscriptionWebApi
+
+    monkeypatch.setattr(main_mod, "_resolve_plugin_data_dir", lambda: tmp_path)
+    ctx = _FakeContext()
+
+    class _SavingConfig(dict):
+        def save_config(self) -> None:
+            raise RuntimeError("disk write failed with secret=SUPER_SECRET_PWD_999")
+
+    cfg = _SavingConfig(
+        {
+            "zaimanhua": {"password": "SUPER_SECRET_PWD_999"},
+            "comments": {"enable_comments": False},
+            "subscription": {"enabled": True, "push_mode": "full_chapter"},
+        }
+    )
+    plugin = MangaForwardPlugin(context=ctx, config=cfg)  # type: ignore[arg-type]
+    dyn_copy = _DynamicSubSource(SourceId.COPYMANGA)
+    get_by_id_calls = 0
+    orig_get_by_id = dyn_copy.get_manga_by_id
+
+    async def _counted_get_by_id(manga_id: str) -> MangaCandidate:
+        nonlocal get_by_id_calls
+        get_by_id_calls += 1
+        return await orig_get_by_id(manga_id)
+
+    dyn_copy.get_manga_by_id = _counted_get_by_id  # type: ignore[method-assign]
+    plugin._orchestrator._sources = {  # type: ignore[assignment]
+        SourceId.ZAIMANHUA: _DynamicSubSource(SourceId.ZAIMANHUA),
+        SourceId.COPYMANGA: dyn_copy,
+        SourceId.KOMIIC: _DynamicSubSource(SourceId.KOMIIC),
+    }
+
+    logged_messages: list[str] = []
+    monkeypatch.setattr(
+        "core.web_api.logger.warning", lambda msg, *a, **k: logged_messages.append(str(msg))
+    )
+    monkeypatch.setattr(
+        "core.web_api.logger.error", lambda msg, *a, **k: logged_messages.append(str(msg))
+    )
+
+    await plugin.initialize()
+    try:
+        route_map = {route: handler for route, handler, _, _ in ctx.registered_web_apis}
+        base = "/astrbot_plugin_manga_forward"
+
+        # 1. SUB-6 / CM-4：携带完整候选元数据新增订阅时，零调用 get_manga_by_id 且完整保留作者/封面/安全链接
+        with bind_request_context(
+            _make_plugin_request(
+                "POST",
+                f"{base}/subscriptions/add",
+                body={
+                    "umo": "qq_napcat:GroupMessage:777888",
+                    "query": "黑暗集会",
+                    "source": "copymanga",
+                    "manga_id": "heianjihui",
+                    "manga_title": "黑暗集会",
+                    "authors": ["近藤宪一"],
+                    "cover_url": "https://img.example.com/cover.jpg",
+                    "manga_url": "javascript:alert(1)",
+                    "pinned_source": False,
+                    "push_mode_override": "",
+                },
+            )
+        ):
+            add_meta_resp = _decode_json_response(await route_map[f"{base}/subscriptions/add"]())
+        assert add_meta_resp["status"] == "ok"
+        assert get_by_id_calls == 0
+        sub_meta = add_meta_resp["data"]["subscription"]
+        assert sub_meta["authors"] == ["近藤宪一"]
+        assert sub_meta["cover_url"] == "https://img.example.com/cover.jpg"
+        assert sub_meta["manga_url"] == ""  # 非 http/https 协议被后端同步拦截清空
+        assert sub_meta["pinned_source"] is False
+        assert sub_meta["push_mode_override"] == "inherit"
+
+        # 当仅传 source + manga_id 且未传 manga_title 时，仍走 get_manga_by_id 拉取真实标题
+        with bind_request_context(
+            _make_plugin_request(
+                "POST",
+                f"{base}/subscriptions/add",
+                body={
+                    "umo": "qq_napcat:GroupMessage:888999",
+                    "source": "copymanga",
+                    "manga_id": "47682",
+                },
+            )
+        ):
+            add_id_only = _decode_json_response(await route_map[f"{base}/subscriptions/add"]())
+        assert add_id_only["status"] == "ok"
+        assert get_by_id_calls == 1
+
+        # 2. MANDATORY ZERO-FALSE-400 与严格非法入参拦截校验
+        for valid_src in (None, "", "auto", "all", "zaimanhua"):
+            with bind_request_context(
+                _make_plugin_request(
+                    "POST",
+                    f"{base}/subscriptions/search",
+                    body={"query": "黑暗集会", "source": valid_src},
+                )
+            ):
+                resp = _decode_json_response(await route_map[f"{base}/subscriptions/search"]())
+            assert resp["status"] == "ok"
+
+        with bind_request_context(
+            _make_plugin_request(
+                "POST",
+                f"{base}/subscriptions/search",
+                body={"query": "黑暗集会", "source": "nonexistent_site"},
+            )
+        ):
+            bad_src = _decode_json_response(await route_map[f"{base}/subscriptions/search"]())
+        assert bad_src["status"] == "error"
+
+        # bool True 绝不可被当作 sub_id=1 修改或删除
+        with bind_request_context(
+            _make_plugin_request("POST", f"{base}/subscriptions/delete", body={"sub_id": True})
+        ):
+            bool_del = _decode_json_response(await route_map[f"{base}/subscriptions/delete"]())
+        assert bool_del["status"] == "error"
+        assert await plugin._sub_store.get_subscription(1) is not None
+
+        # /subscriptions/poll 空参/空字符串合法，0/负数/bool 拒绝
+        for ok_poll_body in ({}, {"sub_id": None}, {"sub_id": ""}):
+            with bind_request_context(
+                _make_plugin_request("POST", f"{base}/subscriptions/poll", body=ok_poll_body)
+            ):
+                p_ok = _decode_json_response(await route_map[f"{base}/subscriptions/poll"]())
+            assert p_ok["status"] == "ok"
+        for bad_poll_sid in (0, -2, True, "abc"):
+            with bind_request_context(
+                _make_plugin_request(
+                    "POST", f"{base}/subscriptions/poll", body={"sub_id": bad_poll_sid}
+                )
+            ):
+                p_bad = _decode_json_response(await route_map[f"{base}/subscriptions/poll"]())
+            assert p_bad["status"] == "error"
+
+        # GET /history?sub_id=abc 拒绝（不泄露全局历史），空 sub_id 合法
+        with bind_request_context(
+            _make_plugin_request("GET", f"{base}/history", query={"sub_id": ""})
+        ):
+            h_ok = _decode_json_response(await route_map[f"{base}/history"]())
+        assert h_ok["status"] == "ok"
+        with bind_request_context(
+            _make_plugin_request("GET", f"{base}/history", query={"sub_id": "invalid"})
+        ):
+            h_bad = _decode_json_response(await route_map[f"{base}/history"]())
+        assert h_bad["status"] == "error"
+
+        # POST /history/clear 空 status 默认为 all；非法 status 返回 400
+        with bind_request_context(
+            _make_plugin_request("POST", f"{base}/history/clear", body={"status": "bad_val"})
+        ):
+            c_bad = _decode_json_response(await route_map[f"{base}/history/clear"]())
+        assert c_bad["status"] == "error"
+        with bind_request_context(
+            _make_plugin_request("POST", f"{base}/history/clear", body={"status": ""})
+        ):
+            c_ok = _decode_json_response(await route_map[f"{base}/history/clear"]())
+        assert c_ok["status"] == "ok"
+
+        # POST /settings/save 字符串布尔 "false" 正确解析为 False，空 push_mode 保持原值，且日志脱敏不泄露密码
+        with bind_request_context(
+            _make_plugin_request(
+                "POST",
+                f"{base}/settings/save",
+                body={"group_admin_only": "false", "push_mode": ""},
+            )
+        ):
+            s_ok = _decode_json_response(await route_map[f"{base}/settings/save"]())
+        assert s_ok["status"] == "ok"
+        assert s_ok["data"]["settings"]["group_admin_only"] is False
+        assert s_ok["data"]["settings"]["push_mode"] == "full_chapter"
+        assert any("***" in m for m in logged_messages)
+        assert all("SUPER_SECRET_PWD_999" not in m for m in logged_messages)
+
+        # 3. 重载路由隔离：旧实例 unregister_routes 绝不误删新实例已覆盖注册的同名路由
+        newer_api = SubscriptionWebApi(
+            plugin_name="astrbot_plugin_manga_forward",
+            service=plugin._sub_service,
+            orchestrator=plugin._orchestrator,
+            raw_config_getter=lambda: cfg,
+            context=ctx,
+        )
+        newer_api.register_routes()
+        plugin._web_api.unregister_routes()
+        assert len(ctx.registered_web_apis) == 14
+        assert all(
+            getattr(item[1], "__self__", None) is newer_api for item in ctx.registered_web_apis
+        )
+        newer_api.unregister_routes()
+        assert ctx.registered_web_apis == []
+
+        # 4. SUB-3 / SUB-6 / SUB-8：验证 views/subscriptions/app.js 脚本与 safeHttpUrl 协议白名单
+        app_js_path = Path(__file__).resolve().parent.parent / "views" / "subscriptions" / "app.js"
+        app_js_src = app_js_path.read_text(encoding="utf-8")
+        assert "function safeHttpUrl(" in app_js_src
+        assert 'addSourceSelect").addEventListener("change"' in app_js_src
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            check_proc = subprocess.run(
+                [node_bin, "--check", str(app_js_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert check_proc.returncode == 0, check_proc.stderr
+
+            # 在最小化 DOM 桩环境中真实加载 app.js，验证 javascript:/data: 恶意链接被拦截为纯 span 而 https 正常渲染
+            dom_harness = f"""
+const listeners = {{}};
+function makeEl() {{
+  return {{
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    checked: false,
+    disabled: false,
+    options: [],
+    selectedIndex: 0,
+    dataset: {{}},
+    classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains() {{ return false; }} }},
+    addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+    appendChild() {{}},
+    remove() {{}},
+    reset() {{}},
+  }};
+}}
+const elements = {{}};
+global.window = {{
+  location: {{ origin: "http://127.0.0.1:6185" }},
+  confirm: () => true,
+  AstrBotPluginView: {{
+    ready: async () => {{}},
+    onContext: () => {{}},
+    apiGet: async (ep) => {{
+      if (ep === "overview") return {{ stats: {{ total_subscriptions: 2 }}, settings: {{ enabled: true }} }};
+      if (ep === "subscriptions") return {{
+        items: [
+          {{ sub_id: 1, manga_title: "恶意条目", manga_url: "javascript:alert(document.cookie)", source: "zaimanhua", enabled: true }},
+          {{ sub_id: 2, manga_title: "正常条目", manga_url: "https://manhua.zaimanhua.com/details/47682", source: "zaimanhua", enabled: true }}
+        ]
+      }};
+      if (ep === "history") return {{ items: [] }};
+      return {{}};
+    }},
+    apiPost: async () => ({{}})
+  }}
+}};
+global.document = {{
+  documentElement: {{ setAttribute() {{}} }},
+  getElementById(id) {{ return (elements[id] = elements[id] || makeEl()); }},
+  querySelectorAll() {{ return []; }},
+  createElement() {{ return makeEl(); }},
+  addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }}
+}};
+require({json.dumps(str(app_js_path))});
+(async () => {{
+  for (const fn of (listeners["DOMContentLoaded"] || [])) await fn();
+  await new Promise((r) => setTimeout(r, 30));
+  const html = elements["subsTableContainer"].innerHTML;
+  if (html.includes("javascript:")) process.exit(2);
+  if (!html.includes('<span class="manga-cell-title">《恶意条目》</span>')) process.exit(3);
+  if (!html.includes('href="https://manhua.zaimanhua.com/details/47682"')) process.exit(4);
+}})();
+"""
+            dom_proc = subprocess.run(
+                [node_bin, "-e", dom_harness],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert dom_proc.returncode == 0, f"code={dom_proc.returncode} stderr={dom_proc.stderr}"
+    finally:
+        await plugin.terminate()

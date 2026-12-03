@@ -113,8 +113,15 @@ class TempDirManager:
 
     def create_scope(self) -> TempScope:
         scope_dir = (self._base_dir / f"req_{int(time.time())}_{uuid.uuid4().hex[:8]}").resolve()
-        scope_dir.mkdir(parents=True, exist_ok=True)
         self._active_scopes.add(scope_dir)
+        try:
+            try:
+                scope_dir.mkdir(parents=True, exist_ok=True)
+            except FileNotFoundError:
+                scope_dir.mkdir(parents=True, exist_ok=True)
+        except BaseException:
+            self._active_scopes.discard(scope_dir)
+            raise
         return TempScope(scope_dir, on_release=self._release_scope)
 
     async def cleanup_expired(self, *, force_all_inactive: bool = False) -> int:
@@ -139,7 +146,7 @@ class TempDirManager:
             except OSError:
                 continue
 
-            if resolved in active_paths:
+            if resolved in active_paths or resolved in self._active_scopes:
                 continue
 
             if child.is_file():
@@ -172,12 +179,13 @@ class TempDirManager:
                 total_inactive_bytes -= sz
                 removed += 1
 
-        # 若 temp/ 根目录已完全为空，移除空目录保持整洁
-        try:
-            if not any(self._base_dir.iterdir()):
-                self._base_dir.rmdir()
-        except OSError:
-            pass
+        # 若无活跃作用域且 temp/ 根目录已完全为空，移除空目录保持整洁
+        if not self._active_scopes:
+            try:
+                if not any(self._base_dir.iterdir()):
+                    self._base_dir.rmdir()
+            except OSError:
+                pass
         return removed
 
 
@@ -253,14 +261,18 @@ class ChapterImageDownloader:
         quota_lock = asyncio.Lock()
         url_refresh_lock = asyncio.Lock()
         refreshed_quota_once = False
+        quota_gen = 0
         total_bytes = 0
         abort_exc: Exception | None = None
 
-        async def _refresh_slot_spec(slot_idx: int, failed_url: str) -> PageSpec | None:
-            """当单页遇 401/403 签名过期时，串行整章重刷并同步更新全部待下载槽位的 `live_specs`，杜绝风暴。"""
+        def _spec_changed(a: PageSpec, b: PageSpec) -> bool:
+            return a.url != b.url or a.headers != b.headers
+
+        async def _refresh_slot_spec(slot_idx: int, failed_spec: PageSpec) -> PageSpec | None:
+            """当单页遇 401/403/402 签名或鉴权过期时，串行整章重刷并同步更新全部待下载槽位的 `live_specs`，杜绝风暴。"""
             async with url_refresh_lock:
-                if live_specs[slot_idx].url != failed_url:
-                    # 其他协程刚刚已完成整卷签名重刷，直接零开销复用最新 URL
+                if _spec_changed(live_specs[slot_idx], failed_spec):
+                    # 其他协程刚刚已完成整卷签名或 Cookie 重刷，直接零开销复用最新规格
                     return live_specs[slot_idx]
 
                 batch_fn = getattr(source, "refresh_all_page_urls", None)
@@ -279,7 +291,7 @@ class ChapterImageDownloader:
                 return None
 
         async def _download_one(slot_idx: int) -> None:
-            nonlocal refreshed_quota_once, total_bytes, abort_exc
+            nonlocal refreshed_quota_once, quota_gen, total_bytes, abort_exc
             if abort_exc is not None:
                 return
 
@@ -291,15 +303,21 @@ class ChapterImageDownloader:
                 cur_spec = live_specs[slot_idx]
                 last_err = ""
                 raw_dest = dest_dir / f"{slot_idx + 1:04d}.raw"
+                attempt = 0
+                quota_retried = False
 
-                for attempt in range(4):
+                while attempt < 4:
                     if abort_exc is not None:
                         return
+                    if _spec_changed(live_specs[slot_idx], cur_spec):
+                        cur_spec = live_specs[slot_idx]
+
                     remaining_budget = chapter_cap - total_bytes
                     if remaining_budget <= 0:
                         last_err = "超出单话累计体积安全上限"
                         break
 
+                    req_is_initial_spec = not _spec_changed(cur_spec, ordered_specs[slot_idx])
                     per_file_cap = min(single_cap, remaining_budget)
                     try:
                         st_res = await _stream_or_fallback_get(
@@ -314,27 +332,46 @@ class ChapterImageDownloader:
                         last_err = str(exc)
                         if attempt < 3:
                             await asyncio.sleep(0.4 * (attempt + 1))
+                        attempt += 1
                         continue
+                    except BaseException:
+                        raw_dest.unlink(missing_ok=True)
+                        raise
 
                     if st_res.status == 402:
                         raw_dest.unlink(missing_ok=True)
                         async with quota_lock:
-                            if not refreshed_quota_once:
-                                refreshed_quota_once = True
-                                new_spec = await _refresh_slot_spec(slot_idx, cur_spec.url)
-                                if new_spec is not None:
-                                    cur_spec = new_spec
+                            if abort_exc is not None:
+                                return
+                            if quota_gen > 0 and req_is_initial_spec and not quota_retried:
+                                if _spec_changed(live_specs[slot_idx], cur_spec):
+                                    cur_spec = live_specs[slot_idx]
+                                    quota_retried = True
                                     continue
-                        abort_exc = SourceQuotaError(
-                            "Komiic 今日免费图片读取次数已达上限，请配置有效登录账号/Cookie 或明日再试"
-                        )
-                        return
+                                new_spec = await _refresh_slot_spec(slot_idx, cur_spec)
+                                if new_spec is not None and _spec_changed(new_spec, cur_spec):
+                                    cur_spec = new_spec
+                                    quota_retried = True
+                                    continue
+                            elif not refreshed_quota_once:
+                                refreshed_quota_once = True
+                                new_spec = await _refresh_slot_spec(slot_idx, cur_spec)
+                                if new_spec is not None and _spec_changed(new_spec, cur_spec):
+                                    quota_gen += 1
+                                    cur_spec = new_spec
+                                    quota_retried = True
+                                    continue
+                            abort_exc = SourceQuotaError(
+                                "Komiic 今日免费图片读取次数已达上限，请配置有效登录账号/Cookie 或明日再试"
+                            )
+                            return
 
                     if st_res.status in (401, 403) and attempt < 3:
                         raw_dest.unlink(missing_ok=True)
-                        new_spec = await _refresh_slot_spec(slot_idx, cur_spec.url)
+                        new_spec = await _refresh_slot_spec(slot_idx, cur_spec)
                         if new_spec is not None:
                             cur_spec = new_spec
+                            attempt += 1
                             continue
 
                     if st_res.status != 200:
@@ -342,6 +379,7 @@ class ChapterImageDownloader:
                         last_err = f"HTTP {st_res.status}"
                         if attempt < 3:
                             await asyncio.sleep(0.4 * (attempt + 1))
+                        attempt += 1
                         continue
 
                     ext = detect_image_extension(st_res.head_bytes)
@@ -349,16 +387,28 @@ class ChapterImageDownloader:
                         raw_dest.unlink(missing_ok=True)
                         last_err = "响应内容非有效图片格式"
                         if attempt < 3:
-                            new_spec = await _refresh_slot_spec(slot_idx, cur_spec.url)
-                            if new_spec is not None and new_spec.url != cur_spec.url:
+                            new_spec = await _refresh_slot_spec(slot_idx, cur_spec)
+                            if new_spec is not None and _spec_changed(new_spec, cur_spec):
                                 cur_spec = new_spec
+                                attempt += 1
                                 continue
                             await asyncio.sleep(0.4 * (attempt + 1))
+                        attempt += 1
                         continue
 
-                    final_path = dest_dir / f"{slot_idx + 1:04d}{ext}"
-                    await asyncio.to_thread(os.replace, raw_dest, final_path)
+                    if total_bytes + st_res.size_bytes > chapter_cap:
+                        raw_dest.unlink(missing_ok=True)
+                        last_err = "超出单话累计体积安全上限"
+                        break
+
                     total_bytes += st_res.size_bytes
+                    final_path = dest_dir / f"{slot_idx + 1:04d}{ext}"
+                    try:
+                        await asyncio.to_thread(os.replace, raw_dest, final_path)
+                    except BaseException:
+                        total_bytes = max(0, total_bytes - st_res.size_bytes)
+                        raw_dest.unlink(missing_ok=True)
+                        raise
                     slots[slot_idx] = DownloadedPage(
                         index=slot_idx,
                         local_path=final_path,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -21,6 +22,7 @@ from .config import redact_secrets
 from .image_downloader import TempDirManager
 from .models import (
     ChapterInfo,
+    ChapterKind,
     MangaCandidate,
     MangaForwardError,
     SourceId,
@@ -31,11 +33,79 @@ from .onebot_sender import (
 )
 from .orchestrator import MangaForwardOrchestrator
 from .subscription_store import (
+    MAX_SEEN_CHAPTER_IDS,
     PushHistoryRecord,
     SubscriptionEntry,
     SubscriptionStore,
 )
 from .text_utils import normalize_for_match, to_simplified
+
+
+def _watermark_progress_key(
+    part_number: int | None,
+    chapter_number: float,
+    sub_order: int,
+) -> tuple[int, float, float]:
+    """将章节水位映射为单调递增比较键（完整话 `sub_order=0` 视为涵盖同话全部拆分篇）。"""
+    eff_part = part_number or 1
+    eff_num = round(chapter_number, 4)
+    eff_sub = float("inf") if sub_order == 0 else float(sub_order)
+    return (eff_part, eff_num, eff_sub)
+
+
+def _can_advance_numeric_watermark(
+    cur_part: int | None,
+    cur_num: float | None,
+    cur_sub: int,
+    new_part: int | None,
+    new_num: float,
+    new_sub: int,
+) -> bool:
+    """判断新推送章节是否不早于当前已记录的数字水位（防止旧章节或跨部回退倒挂）。"""
+    if cur_num is None:
+        return True
+    if (cur_part or 1) == (new_part or 1) and math.isclose(cur_num, new_num, abs_tol=1e-4):
+        if cur_sub == 0:
+            return new_sub == 0
+        return new_sub == 0 or new_sub >= cur_sub
+    return _watermark_progress_key(new_part, new_num, new_sub) >= _watermark_progress_key(
+        cur_part,
+        cur_num,
+        cur_sub,
+    )
+
+
+def _collect_recent_chapter_ids(
+    chapters: list[ChapterInfo],
+    latest_id: str = "",
+) -> list[str]:
+    """按阅读/更新时间升序提取最近章节 ID（兼容再漫画倒序目录，防止旧章节误判为新更）。"""
+    ordered = sorted(
+        chapters,
+        key=lambda c: (
+            1 if (c.kind == ChapterKind.CHAPTER and not c.is_trial) else 0,
+            1 if c.number is not None else 0,
+            c.part_number or 1,
+            round(c.number, 4) if c.number is not None else -1.0,
+            c.sub_order,
+            c.updated_at if c.updated_at > 0 else 0,
+            c.order_index,
+        ),
+    )
+    seen_ids: list[str] = []
+    for ch in ordered:
+        cid = (ch.chapter_id or "").strip()
+        if not cid:
+            continue
+        if cid in seen_ids:
+            seen_ids.remove(cid)
+        seen_ids.append(cid)
+    clean_latest = (latest_id or "").strip()
+    if clean_latest:
+        if clean_latest in seen_ids:
+            seen_ids.remove(clean_latest)
+        seen_ids.append(clean_latest)
+    return seen_ids[-MAX_SEEN_CHAPTER_IDS:]
 
 
 @dataclass(slots=True)
@@ -134,9 +204,7 @@ class SubscriptionService:
             preferred_candidate=preferred_candidate,
         )
         ch_id, ch_title, ch_num, ch_part, ch_sub = extract_chapter_watermark(latest)
-        recent_ids = [c.chapter_id for c in chapters[-40:] if c.chapter_id]
-        if ch_id and ch_id not in recent_ids:
-            recent_ids.append(ch_id)
+        recent_ids = _collect_recent_chapter_ids(chapters, ch_id)
 
         now = int(time.time())
         is_pinned = pinned_source if pinned_source is not None else (forced_source is not None)
@@ -194,6 +262,7 @@ class SubscriptionService:
             )
 
         # 支持单个或多个纯数字 ID（如 `1` 或 `1,2,3`）
+        has_hash_prefix = clean.startswith("#")
         parts = [
             p.strip().lstrip("#")
             for p in clean.replace("，", ",").replace("、", ",").split(",")
@@ -201,18 +270,38 @@ class SubscriptionService:
         ]
         if parts and all(p.isdigit() for p in parts):
             ids = [int(p) for p in parts]
-            return await self._store.delete_subscriptions(ids, umo_scope=umo_scope)
+            removed_by_id = await self._store.delete_subscriptions(ids, umo_scope=umo_scope)
+            if removed_by_id or has_hash_prefix or len(parts) > 1:
+                return removed_by_id
+            # 若单个无 # 前缀的纯数字未命中任何订阅编号，兼容《86》等纯数字漫画名精确退订
+            num_norm = normalize_for_match(to_simplified(clean))
+            exact_num_ids = [
+                s.sub_id
+                for s in session_subs
+                if num_norm
+                and (
+                    num_norm == normalize_for_match(to_simplified(s.manga_title))
+                    or num_norm == normalize_for_match(to_simplified(s.manga_query))
+                )
+            ]
+            if not exact_num_ids:
+                return []
+            return await self._store.delete_subscriptions(exact_num_ids, umo_scope=umo_scope)
 
-        # 按漫画标题或查询名模糊/规范化匹配
+        # 按漫画标题或查询名匹配：优先精确匹配，无精确命中时再回退子串匹配（防止退订正篇误删同名续作/外传）
         target_norm = normalize_for_match(to_simplified(clean))
-        matched_ids: list[int] = []
+        if not target_norm:
+            return []
+        exact_ids: list[int] = []
+        substring_ids: list[int] = []
         for s in session_subs:
             t_norm = normalize_for_match(to_simplified(s.manga_title))
             q_norm = normalize_for_match(to_simplified(s.manga_query))
-            if target_norm and (
-                target_norm == t_norm or target_norm == q_norm or target_norm in t_norm
-            ):
-                matched_ids.append(s.sub_id)
+            if target_norm == t_norm or target_norm == q_norm:
+                exact_ids.append(s.sub_id)
+            elif target_norm in t_norm:
+                substring_ids.append(s.sub_id)
+        matched_ids = exact_ids if exact_ids else substring_ids
         if not matched_ids:
             return []
         return await self._store.delete_subscriptions(matched_ids, umo_scope=umo_scope)
@@ -252,6 +341,7 @@ class SubscriptionService:
             raise MangaForwardError(f"未找到编号为 #{sub_id} 的漫画订阅")
 
         latest_watermark: tuple[str, str, float | None, int | None, int] | None = None
+        reset_seen_ids: list[str] = []
         if reset_to_latest:
             cand = self._candidate_from_entry(existing)
             _, chapters = await self._orchestrator.fetch_subscription_chapters(
@@ -259,7 +349,11 @@ class SubscriptionService:
                 cand,
             )
             latest_chap = pick_latest_subscription_chapter(chapters)
-            latest_watermark = extract_chapter_watermark(latest_chap)
+            if latest_chap is not None:
+                latest_watermark = extract_chapter_watermark(latest_chap)
+                reset_seen_ids = _collect_recent_chapter_ids(chapters, latest_watermark[0])
+            else:
+                reset_seen_ids = _collect_recent_chapter_ids(chapters)
 
         def _mut(s: SubscriptionEntry) -> None:
             if enabled is not None:
@@ -271,14 +365,17 @@ class SubscriptionService:
                 s.push_mode_override = push_mode_override
             if session_label is not None and session_label.strip():
                 s.session_label = session_label.strip()
-            if latest_watermark is not None:
-                cid, ctitle, cnum, cpart, csub = latest_watermark
-                s.last_chapter_id = cid
-                s.last_chapter_title = ctitle
-                s.last_chapter_number = cnum
-                s.last_part_number = cpart
-                s.last_sub_order = csub
-                s.record_seen_chapter(cid)
+            if reset_to_latest:
+                for scid in reset_seen_ids:
+                    s.record_seen_chapter(scid)
+                if latest_watermark is not None:
+                    cid, ctitle, cnum, cpart, csub = latest_watermark
+                    s.last_chapter_id = cid
+                    s.last_chapter_title = ctitle
+                    s.last_chapter_number = cnum
+                    s.last_part_number = cpart
+                    s.last_sub_order = csub
+                    s.record_seen_chapter(cid)
                 s.last_checked_at = int(time.time())
                 s.last_error = ""
                 s.consecutive_failures = 0
@@ -451,18 +548,20 @@ class SubscriptionService:
 
         now = int(time.time())
         cid, ctitle, cnum, cpart, csub = extract_chapter_watermark(target_chap)
+        same_src = eff_source == entry.source_id
 
         def _mut(s: SubscriptionEntry) -> None:
             s.last_checked_at = now
             s.last_pushed_at = now
             s.last_error = ""
             s.consecutive_failures = 0
-            if not s.last_chapter_id:
-                s.last_chapter_id = cid
+            if not s.last_chapter_id and s.last_chapter_number is None:
                 s.last_chapter_title = ctitle
                 s.last_chapter_number = cnum
                 s.last_part_number = cpart
                 s.last_sub_order = csub
+            if same_src and cid and not s.last_chapter_id:
+                s.last_chapter_id = cid
                 s.record_seen_chapter(cid)
 
         await self._store.mutate_subscription(entry.sub_id, _mut)
@@ -555,20 +654,28 @@ class SubscriptionService:
             )
             if sub is not None:
                 cid, ctitle, cnum, cpart, csub = extract_chapter_watermark(matched_chap)
+                same_src = src_id == sub.source_id
 
                 def _clear_err(s: SubscriptionEntry) -> None:
                     s.last_error = ""
                     s.consecutive_failures = 0
                     s.last_pushed_at = now
-                    if cnum is not None and (
-                        s.last_chapter_number is None or cnum >= s.last_chapter_number
+                    if cnum is not None and _can_advance_numeric_watermark(
+                        s.last_part_number,
+                        s.last_chapter_number,
+                        s.last_sub_order,
+                        cpart,
+                        cnum,
+                        csub,
                     ):
-                        s.last_chapter_id = cid
                         s.last_chapter_title = ctitle
                         s.last_chapter_number = cnum
                         s.last_part_number = cpart
                         s.last_sub_order = csub
-                    s.record_seen_chapter(cid)
+                        if same_src and cid:
+                            s.last_chapter_id = cid
+                    if same_src and cid:
+                        s.record_seen_chapter(cid)
 
                 await self._store.mutate_subscription(sub.sub_id, _clear_err)
             assert updated_rec is not None
@@ -631,6 +738,7 @@ class SubscriptionService:
                     cand = self._candidate_from_entry(rep)
                     eff_sid = primary_sid
                     chapters: list[ChapterInfo] = []
+                    safe_fetch_err = ""
 
                     try:
                         cand, chapters = await self._orchestrator.fetch_subscription_chapters(
@@ -687,18 +795,37 @@ class SubscriptionService:
                             continue
 
                     now_check = int(time.time())
-                    # 计算每个订阅各自待推送的新增章节列表
+                    # 计算每个订阅各自待推送的新增章节列表（严格按阅读升序）
                     pending_by_sub: dict[int, list[ChapterInfo]] = {}
-                    chapters_needed_full: dict[
-                        str, tuple[ChapterInfo, list[SubscriptionEntry]]
-                    ] = {}
+                    pending_keys_by_sub: dict[int, set[str]] = {}
+                    distinct_pending: dict[str, tuple[int, ChapterInfo]] = {}
+
+                    def _chap_key(ch: ChapterInfo) -> str:
+                        return ch.chapter_id or f"title:{ch.title}:{ch.order_index}"
 
                     for entry in group_entries:
-                        # 若回退到了异源，仅对有明确数字水位且未锁死源的订阅执行正篇号增量判定
+                        # 若回退到了异源，仅对有明确数字水位且未锁死源的订阅执行正篇号增量判定；
+                        # 对锁死源的订阅记录主源异常状态，避免静默掩盖主源故障
                         if eff_sid != primary_sid and (
                             entry.pinned_source or entry.last_chapter_number is None
                         ):
+                            if safe_fetch_err:
+
+                                def _mark_skipped_fetch_err(
+                                    s: SubscriptionEntry,
+                                    _e: str = safe_fetch_err,
+                                    _t: int = now_check,
+                                ) -> None:
+                                    s.last_checked_at = _t
+                                    s.last_error = _e
+                                    s.consecutive_failures += 1
+
+                                await self._store.mutate_subscription(
+                                    entry.sub_id,
+                                    _mark_skipped_fetch_err,
+                                )
                             continue
+
                         new_chaps = find_new_chapters_since(
                             chapters,
                             last_chapter_id=(
@@ -730,125 +857,212 @@ class SubscriptionService:
                             continue
 
                         pending_by_sub[entry.sub_id] = new_chaps
+                        key_set: set[str] = set()
+                        for ch in new_chaps:
+                            ck = _chap_key(ch)
+                            key_set.add(ck)
+                            if ck not in distinct_pending:
+                                distinct_pending[ck] = (len(distinct_pending), ch)
+                        pending_keys_by_sub[entry.sub_id] = key_set
                         summary.updates_detected += len(new_chaps)
-                        if entry.effective_push_mode(cfg.subscription.push_mode) == "full_chapter":
-                            for ch in new_chaps:
-                                bucket = chapters_needed_full.get(ch.chapter_id)
-                                if bucket is None:
-                                    chapters_needed_full[ch.chapter_id] = (ch, [entry])
-                                else:
-                                    bucket[1].append(entry)
 
                     if not pending_by_sub:
                         continue
 
-                    # 对需要整话合并转发且被多个群同时订阅的同一新话：仅下载/渲染一次，依次发给各群后立即清理
-                    shared_bundles_done: set[tuple[int, str]] = set()
-                    for ch_id, (chap_obj, full_entries) in chapters_needed_full.items():
-                        if len(full_entries) <= 1:
+                    # 严格按全局阅读升序逐话处理：
+                    # 1. 多会话需要同一话 full_chapter 时仅下载/渲染 1 次并共享分发；
+                    # 2. 不同水位的群（如群A待补 85,86 话、群B待推 86 话）先推 85 话再共享推 86 话，绝不乱序；
+                    # 3. 某会话若较早一话推送失败，立即停止推进该会话本轮后续话数，杜绝跳过中间漏话。
+                    ordered_pending_chapters = [
+                        item[1]
+                        for item in sorted(
+                            distinct_pending.values(),
+                            key=lambda pair: (
+                                0 if pair[1].number is not None else 1,
+                                pair[1].part_number or 1,
+                                round(pair[1].number, 4) if pair[1].number is not None else 0.0,
+                                pair[1].sub_order,
+                                pair[1].updated_at if pair[1].updated_at > 0 else 0,
+                                pair[1].order_index,
+                                pair[0],
+                            ),
+                        )
+                    ]
+
+                    failed_subs: set[int] = set()
+                    pushed_count_by_sub: dict[int, int] = {}
+
+                    for chap_obj in ordered_pending_chapters:
+                        ck = _chap_key(chap_obj)
+                        eligible_entries = [
+                            e
+                            for e in group_entries
+                            if ck in pending_keys_by_sub.get(e.sub_id, ())
+                            and e.sub_id not in failed_subs
+                        ]
+                        if not eligible_entries:
                             continue
-                        shared_scope = self._temp_mgr.create_scope()
-                        try:
-                            shared_bundle = await self._orchestrator.download_chapter_for_push(
-                                source_id=eff_sid,
-                                manga=cand,
-                                chapter=chap_obj,
-                                temp_scope=shared_scope,
-                                subdir_tag=f"shared_{ch_id}",
-                                umo=full_entries[0].umo,
-                                allow_cross_source_fallback=True,
-                            )
-                            for idx_e, target_entry in enumerate(full_entries):
-                                is_last_target = idx_e == len(full_entries) - 1
-                                rec = await self._deliver_chapter_to_entry(
-                                    entry=target_entry,
+
+                        if any(pushed_count_by_sub.get(e.sub_id, 0) > 0 for e in eligible_entries):
+                            await asyncio.sleep(1.0)
+
+                        full_entries = [
+                            e
+                            for e in eligible_entries
+                            if e.effective_push_mode(cfg.subscription.push_mode) == "full_chapter"
+                        ]
+                        text_entries = [
+                            e
+                            for e in eligible_entries
+                            if e.effective_push_mode(cfg.subscription.push_mode) != "full_chapter"
+                        ]
+
+                        if full_entries:
+                            allow_cross_fb = any(not e.pinned_source for e in full_entries)
+                            chap_scope = self._temp_mgr.create_scope()
+                            try:
+                                shared_bundle = await self._orchestrator.download_chapter_for_push(
                                     source_id=eff_sid,
                                     manga=cand,
                                     chapter=chap_obj,
-                                    push_mode="full_chapter",
-                                    trigger=trigger,
-                                    pre_downloaded_bundle=shared_bundle,
-                                    unlink_after_send=is_last_target,
+                                    temp_scope=chap_scope,
+                                    subdir_tag=f"push_{chap_obj.chapter_id or 'chap'}",
+                                    umo=full_entries[0].umo,
+                                    allow_cross_source_fallback=allow_cross_fb,
                                 )
-                                shared_bundles_done.add((target_entry.sub_id, ch_id))
-                                if rec.status == "success":
-                                    summary.pushed_success += 1
-                                    await self._advance_entry_watermark(
-                                        target_entry.sub_id,
-                                        chap_obj,
-                                        same_source=(eff_sid == primary_sid),
-                                    )
-                                else:
-                                    summary.pushed_failed += 1
-                                    await self._record_entry_push_error(
-                                        target_entry.sub_id,
-                                        rec.error,
-                                    )
-                        except Exception as dl_exc:
-                            safe_dl_err = redact_secrets(
-                                f"{type(dl_exc).__name__}: {dl_exc}",
-                                secrets,
-                            )
-                            for target_entry in full_entries:
-                                shared_bundles_done.add((target_entry.sub_id, ch_id))
-                                summary.pushed_failed += 1
-                                await self._store.add_history(
-                                    PushHistoryRecord(
-                                        history_id=0,
-                                        sub_id=target_entry.sub_id,
-                                        umo=target_entry.umo,
-                                        session_label=target_entry.session_label,
-                                        bot_self_id=target_entry.bot_self_id,
-                                        manga_title=cand.title,
-                                        source=eff_sid.value,
-                                        manga_id=cand.manga_id,
-                                        chapter_id=chap_obj.chapter_id,
-                                        chapter_title=chap_obj.title,
-                                        chapter_url=chap_obj.url,
+                                deliverable_full: list[SubscriptionEntry] = []
+                                for target_entry in full_entries:
+                                    if (
+                                        shared_bundle.source != eff_sid
+                                        and target_entry.pinned_source
+                                    ):
+                                        pin_err = (
+                                            f"[{eff_sid.display_name}] 锁定源下载《{cand.title}》"
+                                            f"({chap_obj.title})失败"
+                                        )
+                                        summary.pushed_failed += 1
+                                        failed_subs.add(target_entry.sub_id)
+                                        await self._store.add_history(
+                                            PushHistoryRecord(
+                                                history_id=0,
+                                                sub_id=target_entry.sub_id,
+                                                umo=target_entry.umo,
+                                                session_label=target_entry.session_label,
+                                                bot_self_id=target_entry.bot_self_id,
+                                                manga_title=cand.title,
+                                                source=eff_sid.value,
+                                                manga_id=cand.manga_id,
+                                                chapter_id=chap_obj.chapter_id,
+                                                chapter_title=chap_obj.title,
+                                                chapter_url=chap_obj.url,
+                                                push_mode="full_chapter",
+                                                trigger=trigger,
+                                                status="failed",
+                                                error=pin_err,
+                                                timestamp=int(time.time()),
+                                            )
+                                        )
+                                        await self._record_entry_push_error(
+                                            target_entry.sub_id,
+                                            pin_err,
+                                        )
+                                    else:
+                                        deliverable_full.append(target_entry)
+
+                                for idx_e, target_entry in enumerate(deliverable_full):
+                                    is_last_target = idx_e == len(deliverable_full) - 1
+                                    rec = await self._deliver_chapter_to_entry(
+                                        entry=target_entry,
+                                        source_id=shared_bundle.source,
+                                        manga=shared_bundle.manga,
+                                        chapter=chap_obj,
                                         push_mode="full_chapter",
                                         trigger=trigger,
-                                        status="failed",
-                                        error=safe_dl_err,
+                                        pre_downloaded_bundle=shared_bundle,
+                                        unlink_after_send=is_last_target,
                                     )
+                                    if rec.status == "success":
+                                        summary.pushed_success += 1
+                                        pushed_count_by_sub[target_entry.sub_id] = (
+                                            pushed_count_by_sub.get(target_entry.sub_id, 0) + 1
+                                        )
+                                        await self._advance_entry_watermark(
+                                            target_entry.sub_id,
+                                            chap_obj,
+                                            same_source=(
+                                                eff_sid == primary_sid
+                                                and shared_bundle.source == primary_sid
+                                            ),
+                                        )
+                                    else:
+                                        summary.pushed_failed += 1
+                                        failed_subs.add(target_entry.sub_id)
+                                        await self._record_entry_push_error(
+                                            target_entry.sub_id,
+                                            rec.error,
+                                        )
+                            except Exception as dl_exc:
+                                safe_dl_err = redact_secrets(
+                                    f"{type(dl_exc).__name__}: {dl_exc}",
+                                    secrets,
                                 )
-                                await self._record_entry_push_error(
-                                    target_entry.sub_id,
-                                    safe_dl_err,
-                                )
-                        finally:
-                            await shared_scope.cleanup()
+                                now_dl_err = int(time.time())
+                                for target_entry in full_entries:
+                                    summary.pushed_failed += 1
+                                    failed_subs.add(target_entry.sub_id)
+                                    await self._store.add_history(
+                                        PushHistoryRecord(
+                                            history_id=0,
+                                            sub_id=target_entry.sub_id,
+                                            umo=target_entry.umo,
+                                            session_label=target_entry.session_label,
+                                            bot_self_id=target_entry.bot_self_id,
+                                            manga_title=cand.title,
+                                            source=eff_sid.value,
+                                            manga_id=cand.manga_id,
+                                            chapter_id=chap_obj.chapter_id,
+                                            chapter_title=chap_obj.title,
+                                            chapter_url=chap_obj.url,
+                                            push_mode="full_chapter",
+                                            trigger=trigger,
+                                            status="failed",
+                                            error=safe_dl_err,
+                                            timestamp=now_dl_err,
+                                        )
+                                    )
+                                    await self._record_entry_push_error(
+                                        target_entry.sub_id,
+                                        safe_dl_err,
+                                    )
+                            finally:
+                                await chap_scope.cleanup()
 
-                    # 处理其余单会话章节推送（或 text_only 推送），严格按阅读顺序推进水位
-                    for entry in group_entries:
-                        sub_chaps = pending_by_sub.get(entry.sub_id)
-                        if not sub_chaps:
-                            continue
-                        mode = entry.effective_push_mode(cfg.subscription.push_mode)
-                        for idx_c, chap_obj in enumerate(sub_chaps):
-                            if (entry.sub_id, chap_obj.chapter_id) in shared_bundles_done:
-                                continue
-                            if idx_c > 0:
-                                await asyncio.sleep(1.0)
+                        for target_entry in text_entries:
                             rec = await self._deliver_chapter_to_entry(
-                                entry=entry,
+                                entry=target_entry,
                                 source_id=eff_sid,
                                 manga=cand,
                                 chapter=chap_obj,
-                                push_mode=mode,
+                                push_mode="text_only",
                                 trigger=trigger,
                             )
                             if rec.status == "success":
                                 summary.pushed_success += 1
+                                pushed_count_by_sub[target_entry.sub_id] = (
+                                    pushed_count_by_sub.get(target_entry.sub_id, 0) + 1
+                                )
                                 await self._advance_entry_watermark(
-                                    entry.sub_id,
+                                    target_entry.sub_id,
                                     chap_obj,
                                     same_source=(eff_sid == primary_sid),
                                 )
                             else:
                                 summary.pushed_failed += 1
-                                await self._record_entry_push_error(entry.sub_id, rec.error)
-                                # 若较早一话发送失败，暂停推进该会话后续话数，留待下次按序补推
-                                break
+                                failed_subs.add(target_entry.sub_id)
+                                await self._record_entry_push_error(
+                                    target_entry.sub_id,
+                                    rec.error,
+                                )
 
                 self._last_poll_at = int(time.time())
                 return summary
@@ -870,13 +1084,26 @@ class SubscriptionService:
             s.last_pushed_at = now
             s.last_error = ""
             s.consecutive_failures = 0
-            s.last_chapter_title = ctitle
             if cnum is not None:
-                s.last_chapter_number = cnum
-                s.last_part_number = cpart
-                s.last_sub_order = csub
+                if _can_advance_numeric_watermark(
+                    s.last_part_number,
+                    s.last_chapter_number,
+                    s.last_sub_order,
+                    cpart,
+                    cnum,
+                    csub,
+                ):
+                    s.last_chapter_title = ctitle
+                    s.last_chapter_number = cnum
+                    s.last_part_number = cpart
+                    s.last_sub_order = csub
+                    if same_source and cid:
+                        s.last_chapter_id = cid
+            else:
+                s.last_chapter_title = ctitle
+                if same_source and cid:
+                    s.last_chapter_id = cid
             if same_source and cid:
-                s.last_chapter_id = cid
                 s.record_seen_chapter(cid)
 
         await self._store.mutate_subscription(sub_id, _mut)

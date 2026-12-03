@@ -32,6 +32,15 @@ def _read_head_sync(path: Path, n: int = 32) -> bytes:
         return f.read(n)
 
 
+def _safe_non_neg_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def normalize_t2i_endpoint(url: str) -> str:
     """将用户配置的远程 T2I 地址规范化为以 `/text2img` 结尾的基础路径。"""
     cleaned = (url or "").strip().rstrip("/")
@@ -156,7 +165,7 @@ class CommentCardRenderer:
                     "rank_label": f"{start_rank + offset:02d}",
                     "author": item.author,
                     "content": item.content,
-                    "likes": item.likes,
+                    "likes": _safe_non_neg_int(item.likes),
                 }
                 for offset, item in enumerate(page_items)
             ]
@@ -215,20 +224,29 @@ class CommentCardRenderer:
                 if supports_endpoint_kw and effective_endpoint:
                     kwargs["endpoint"] = effective_endpoint
 
-                raw_path_str = await render_fn(self._tmpl_str, tmpl_data, **kwargs)
-                raw_path = Path(str(raw_path_str))
+                raw_path_str = await asyncio.wait_for(
+                    render_fn(self._tmpl_str, tmpl_data, **kwargs),
+                    timeout=40.0,
+                )
+                cleaned_raw_path = str(raw_path_str or "").strip()
+                if not cleaned_raw_path:
+                    raise RuntimeError("AstrBot HTML 渲染器返回了空文件路径")
+                raw_path = Path(cleaned_raw_path)
                 try:
-                    if raw_path.exists():
-                        if raw_path.stat().st_size > max_image_bytes:
-                            raise RuntimeError("章末吐槽渲染图片超出单张图片体积上限")
-                        head = await asyncio.to_thread(_read_head_sync, raw_path, 32)
-                        ext = detect_image_extension(head) or ".jpg"
-                        target_path = dest_dir / f"comments_{page_idx:02d}{ext}"
-                        await asyncio.to_thread(shutil.move, str(raw_path), str(target_path))
-                        return target_path
+                    if not raw_path.is_file():
+                        raise RuntimeError("AstrBot HTML 渲染器未生成有效图片文件")
+                    if raw_path.stat().st_size > max_image_bytes:
+                        raise RuntimeError("章末吐槽渲染图片超出单张图片体积上限")
+                    head = await asyncio.to_thread(_read_head_sync, raw_path, 32)
+                    ext = detect_image_extension(head)
+                    if ext is None:
+                        raise RuntimeError("AstrBot HTML 渲染器输出内容非合法图片格式")
+                    target_path = dest_dir / f"comments_{page_idx:02d}{ext}"
+                    await asyncio.to_thread(shutil.move, str(raw_path), str(target_path))
+                    return target_path
                 finally:
                     # 若 move 前发生异常，兜底清理 AstrBot 全局临时目录中可能残留的截图文件
-                    if raw_path.exists():
+                    if raw_path.is_file():
                         raw_path.unlink(missing_ok=True)
 
         # 路径 2：直接向远程 astrbot-t2i-service (`/text2img/generate`) 发起异步流式 POST

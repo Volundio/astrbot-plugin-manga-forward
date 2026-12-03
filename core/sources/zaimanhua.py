@@ -100,21 +100,23 @@ class ZaimanhuaSource(BaseMangaSource):
         return candidates
 
     async def get_manga_by_id(self, manga_id: str) -> MangaCandidate:
-        headers = await self._build_headers(platform="pc")
-        resp = await self._http.get(
-            f"{ZMH_V4_API_BASE}/comic/detail/{manga_id}",
-            params={"_v": "2.2.5"},
-            headers=headers,
-        )
         title = f"再漫画#{manga_id}"
-        if resp.status == 200:
-            try:
+        try:
+            headers = await self._build_headers(platform="pc")
+            resp = await self._http.get(
+                f"{ZMH_V4_API_BASE}/comic/detail/{manga_id}",
+                params={"_v": "2.2.5"},
+                headers=headers,
+            )
+            if resp.status == 200:
                 payload = resp.json()
                 inner = ((payload.get("data") or {}).get("data")) or {}
                 if inner.get("title"):
                     title = str(inner["title"])
-            except Exception:
-                pass
+        except Exception as exc:
+            logger.debug(
+                f"再漫画 get_manga_by_id v4 预取异常，交由后续章节接口兜底 (id={manga_id}): {exc}"
+            )
         return MangaCandidate(
             source=SourceId.ZAIMANHUA,
             manga_id=str(manga_id),
@@ -145,8 +147,15 @@ class ZaimanhuaSource(BaseMangaSource):
                 if not cid or not ctitle:
                     continue
                 meta = analyze_chapter_meta(ctitle, group_title)
-                upd = int(item.get("updatetime") or 0)
-                order_val = int(item.get("chapter_order") or seq)
+                try:
+                    upd = int(item.get("updatetime") or 0)
+                except (TypeError, ValueError):
+                    upd = 0
+                raw_order = item.get("chapter_order")
+                try:
+                    order_val = int(raw_order) if raw_order is not None else seq
+                except (TypeError, ValueError):
+                    order_val = seq
                 seq += 1
                 chapters.append(
                     ChapterInfo(
@@ -207,7 +216,13 @@ class ZaimanhuaSource(BaseMangaSource):
                 manga.title = str(v4_data["title"])
 
             raw_groups = v4_data.get("chapters") or v4_data.get("chapterList") or []
-            is_hide_chapter = int(v4_data.get("isHideChapter") or 0) == 1
+            raw_hide = v4_data.get("isHideChapter")
+            if raw_hide is None:
+                raw_hide = v4_data.get("is_hide_chapter")
+            try:
+                is_hide_chapter = int(raw_hide or 0) == 1
+            except (TypeError, ValueError):
+                is_hide_chapter = bool(raw_hide)
             can_read = v4_data.get("canRead", True)
 
             if can_read is False and attempt == 0 and self._has_relogin_capability():
@@ -301,20 +316,28 @@ class ZaimanhuaSource(BaseMangaSource):
                         if can_read is False:
                             need_reauth = True
                             denied_msg = "再漫画当前章节不可读（未登录或账号等级权限不足）"
-                        raw_hd = inner.get("page_url_hd")
-                        raw_std = inner.get("page_url")
-                        chosen = raw_hd if (isinstance(raw_hd, list) and raw_hd) else raw_std
-                        if isinstance(chosen, list):
-                            urls = [str(u).strip() for u in chosen if str(u).strip()]
+                        else:
+                            raw_hd = inner.get("page_url_hd")
+                            raw_std = inner.get("page_url")
+                            chosen = raw_hd if (isinstance(raw_hd, list) and raw_hd) else raw_std
+                            if isinstance(chosen, list):
+                                urls = [str(u).strip() for u in chosen if str(u).strip()]
             except Exception as v4_ch_exc:
                 logger.debug(
                     f"再漫画 v4 章节图片接口异常，将切换 PC 端 comic2 接口兜底 ({manga_id}/{chapter_id}): {v4_ch_exc}"
                 )
 
-            # 若 App h5 接口未拿到图片或请求异常，自动无缝切换 PC comic2/chapter/detail 兜底
+            if not urls and need_reauth and attempt == 0 and self._has_relogin_capability():
+                logger.info(
+                    f"再漫画章节鉴权失效，正在自动重新登录并重试 ({manga.title} {chapter.title})…"
+                )
+                continue
+
+            # 若 App h5 接口未拿到图片（含隐藏章节在 App 端受限）或请求异常，自动无缝切换 PC comic2/chapter/detail 兜底
+            # 注：本轮开头构建 h5_headers 时已执行过 force_refresh=force，此处直接复用最新鉴权态无需重复登录
             if not urls:
                 try:
-                    pc_headers = await self._build_headers(platform="pc", force_refresh=force)
+                    pc_headers = await self._build_headers(platform="pc", force_refresh=False)
                     pc_params: dict[str, Any] = {
                         "comic_id": manga_id,
                         "chapter_id": chapter_id,
@@ -429,7 +452,13 @@ class ZaimanhuaSource(BaseMangaSource):
                     likes = item[3]
             elif isinstance(item, dict):
                 text = str(item.get("content") or item.get("title") or "").strip()
-                likes = int(item.get("num") or item.get("like_amount") or 0)
+                raw_likes = (
+                    item.get("num") if item.get("num") is not None else item.get("like_amount")
+                )
+                try:
+                    likes = int(raw_likes or 0)
+                except (TypeError, ValueError):
+                    likes = 0
                 author = str(item.get("nickname") or "").strip()
 
             if not text or text in seen:

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
+import re
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 from astrbot.api import logger
 
@@ -75,8 +77,12 @@ def decode_jwt_exp(token: str) -> int | None:
     try:
         decoded = base64.urlsafe_b64decode(payload_b64.encode("ascii"))
         obj = json.loads(decoded.decode("utf-8"))
+        if not isinstance(obj, dict):
+            return None
         exp = obj.get("exp")
-        return int(exp) if exp is not None else None
+        if exp is None or isinstance(exp, bool):
+            return None
+        return int(exp)
     except Exception:
         return None
 
@@ -94,6 +100,20 @@ def _credential_fingerprint(username: str, password: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+_QUERY_CRED_RE = re.compile(r"((?:username|email|passwd|password)=)[^&\s;'\"<>]+", re.IGNORECASE)
+
+
+def _sanitize_auth_error(text: str, sensitive_values: list[str]) -> str:
+    if not text:
+        return ""
+    masked = _QUERY_CRED_RE.sub(r"\1***", text)
+    for val in sensitive_values:
+        clean = (val or "").strip()
+        if len(clean) >= 2 and clean in masked:
+            masked = masked.replace(clean, "***")
+    return masked
+
+
 def _read_json_sync(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -106,15 +126,18 @@ def _read_json_sync(path: Path) -> dict[str, Any]:
 
 def _write_json_atomic_sync(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp_path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -125,6 +148,7 @@ class AuthManager:
         self._state_file = state_file
         self._http = http
         self._zmh_lock = asyncio.Lock()
+        self._zmh_sign_lock = asyncio.Lock()
         self._komiic_lock = asyncio.Lock()
         self._file_lock = asyncio.Lock()
         self._memory_state: dict[str, Any] | None = None
@@ -220,15 +244,19 @@ class AuthManager:
         if not force_refresh and cached.get("cred_fp") == fp:
             cached_token = str(cached.get("token") or "")
             cached_cookies = (
-                cached.get("cookies") if isinstance(cached.get("cookies"), dict) else {}
+                dict(cached.get("cookies")) if isinstance(cached.get("cookies"), dict) else {}
             )
             if cached_token and not is_jwt_expired(cached_token, leeway_sec=300):
                 if cfg.auto_sign_in:
-                    await self._maybe_zmh_daily_sign_in(cached_token, cached)
+                    await self._maybe_zmh_daily_sign_in(cached_token)
                 return self._build_zmh_headers(cached_token, cached_cookies)
 
+        seen_updated_at = (
+            float(cached.get("updated_at") or 0.0) if cached.get("cred_fp") == fp else 0.0
+        )
+
         async with self._zmh_lock:
-            # 双重检查锁：若并发协程刚刚完成了重登，直接复用新令牌
+            # 双重检查锁：若并发协程在等待锁期间刚刚完成了重登，直接复用新令牌
             state = await self._load_state()
             cached = state.get("zaimanhua") if isinstance(state.get("zaimanhua"), dict) else {}
             if (
@@ -237,35 +265,44 @@ class AuthManager:
                 and cached.get("token")
                 and not is_jwt_expired(str(cached["token"]), leeway_sec=300)
             ):
-                return self._build_zmh_headers(
-                    str(cached["token"]),
-                    cached.get("cookies") if isinstance(cached.get("cookies"), dict) else {},
+                tok_hit = str(cached["token"])
+                cookies_hit = (
+                    dict(cached.get("cookies")) if isinstance(cached.get("cookies"), dict) else {}
                 )
+                headers_hit = self._build_zmh_headers(tok_hit, cookies_hit)
+                run_sign_tok = tok_hit
+            elif (
+                force_refresh
+                and cached.get("cred_fp") == fp
+                and float(cached.get("updated_at") or 0.0) > seen_updated_at
+                and cached.get("token")
+                and not is_jwt_expired(str(cached["token"]), leeway_sec=60)
+            ):
+                tok_hit = str(cached["token"])
+                cookies_hit = (
+                    dict(cached.get("cookies")) if isinstance(cached.get("cookies"), dict) else {}
+                )
+                headers_hit = self._build_zmh_headers(tok_hit, cookies_hit)
+                run_sign_tok = tok_hit
+            else:
+                token, cookies = await self._login_zaimanhua(cfg.username, cfg.password)
+                prev_updated = float(cached.get("updated_at") or 0.0)
+                new_record: dict[str, Any] = {
+                    "cred_fp": fp,
+                    "token": token,
+                    "cookies": cookies,
+                    "updated_at": max(time.time(), prev_updated + 1e-6),
+                    "last_sign_date": str(cached.get("last_sign_date") or ""),
+                }
+                await self._save_section("zaimanhua", new_record)
+                logger.info("再漫画账号登录成功，已更新并持久化本地 Cookie/Token。")
+                headers_hit = self._build_zmh_headers(token, cookies)
+                run_sign_tok = token
 
-            if force_refresh and cached.get("cred_fp") == fp:
-                updated_at = float(cached.get("updated_at") or 0.0)
-                if (time.time() - updated_at) < 5.0 and cached.get("token"):
-                    # 5 秒内刚刚刷新过，避免并发重复打登录接口
-                    return self._build_zmh_headers(
-                        str(cached["token"]),
-                        cached.get("cookies") if isinstance(cached.get("cookies"), dict) else {},
-                    )
+        if cfg.auto_sign_in:
+            await self._maybe_zmh_daily_sign_in(run_sign_tok)
 
-            token, cookies = await self._login_zaimanhua(cfg.username, cfg.password)
-            new_record: dict[str, Any] = {
-                "cred_fp": fp,
-                "token": token,
-                "cookies": cookies,
-                "updated_at": time.time(),
-                "last_sign_date": str(cached.get("last_sign_date") or ""),
-            }
-            await self._save_section("zaimanhua", new_record)
-            logger.info("再漫画账号登录成功，已更新并持久化本地 Cookie/Token。")
-
-            if cfg.auto_sign_in:
-                await self._maybe_zmh_daily_sign_in(token, new_record)
-
-            return self._build_zmh_headers(token, cookies)
+        return headers_hit
 
     async def _login_zaimanhua(self, username: str, password: str) -> tuple[str, dict[str, str]]:
         """执行再漫画双通道账号密码登录（兼容误粘首尾引号兜底）。"""
@@ -314,12 +351,17 @@ class AuthManager:
                 else:
                     errors.append(f"account-api HTTP {resp.status}")
             except Exception as exc:
-                errors.append(f"account-api 异常: {exc}")
+                safe_exc = _sanitize_auth_error(
+                    str(exc), [username.strip(), password, pwd_try, passwd_md5]
+                )
+                errors.append(f"account-api 异常: {safe_exc}")
 
             # 通道 2：再漫画签到脚本同款 i.zaimanhua.com/lpi/v1/login/passwd
             try:
-                query = urlencode({"username": username.strip(), "passwd": passwd_md5})
-                resp2 = await self._http.post(f"{ZMH_PASSPORT_LOGIN_URL}?{query}")
+                resp2 = await self._http.post(
+                    ZMH_PASSPORT_LOGIN_URL,
+                    params={"username": username.strip(), "passwd": passwd_md5},
+                )
                 if resp2.status == 200:
                     payload2 = resp2.json()
                     errno2 = payload2.get("errno", -1)
@@ -339,31 +381,52 @@ class AuthManager:
                 else:
                     errors.append(f"lpi HTTP {resp2.status}")
             except Exception as exc:
-                errors.append(f"lpi 异常: {exc}")
+                safe_exc2 = _sanitize_auth_error(
+                    str(exc), [username.strip(), password, pwd_try, passwd_md5]
+                )
+                errors.append(f"lpi 异常: {safe_exc2}")
 
         raise SourceAuthError(f"再漫画账号自动登录失败（{'；'.join(errors)}）")
 
-    async def _maybe_zmh_daily_sign_in(self, token: str, record: dict[str, Any]) -> None:
+    async def _check_and_mark_zmh_sign_date(self, today_str: str) -> bool:
+        async with self._file_lock:
+            if self._memory_state is None:
+                self._memory_state = await asyncio.to_thread(_read_json_sync, self._state_file)
+            zmh_sec = self._memory_state.get("zaimanhua")
+            if not isinstance(zmh_sec, dict):
+                zmh_sec = {}
+            if zmh_sec.get("last_sign_date") == today_str:
+                return False
+            updated_sec = dict(zmh_sec)
+            updated_sec["last_sign_date"] = today_str
+            self._memory_state["zaimanhua"] = updated_sec
+            snapshot = dict(self._memory_state)
+            await asyncio.to_thread(_write_json_atomic_sync, self._state_file, snapshot)
+            return True
+
+    async def _maybe_zmh_daily_sign_in(
+        self, token: str, record: dict[str, Any] | None = None
+    ) -> None:
         """每日最多一次自动执行再漫画签到（参考 qd-today 再漫画签到模板，失败静默不阻塞业务）。"""
+        _ = record
         today_str = datetime.now(_CST_TZ).strftime("%Y-%m-%d")
-        if record.get("last_sign_date") == today_str:
-            return
-        record["last_sign_date"] = today_str
-        await self._save_section("zaimanhua", record)
-        try:
-            resp = await self._http.post(
-                ZMH_SIGN_IN_URL,
-                headers={"Authorization": f"Bearer {token}"},
-                timeout_sec=8.0,
-            )
-            if resp.status == 200:
-                data = resp.json()
-                errno = data.get("errno")
-                errmsg = data.get("errmsg") or "成功"
-                if errno in (0, 1):
-                    logger.info(f"再漫画每日自动签到完成：{errmsg}")
-        except Exception as exc:
-            logger.debug(f"再漫画自动签到略过：{exc}")
+        async with self._zmh_sign_lock:
+            if not await self._check_and_mark_zmh_sign_date(today_str):
+                return
+            try:
+                resp = await self._http.post(
+                    ZMH_SIGN_IN_URL,
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout_sec=8.0,
+                )
+                if resp.status == 200:
+                    data = resp.json()
+                    errno = data.get("errno")
+                    errmsg = data.get("errmsg") or "成功"
+                    if errno in (0, 1):
+                        logger.info(f"再漫画每日自动签到完成：{errmsg}")
+            except Exception as exc:
+                logger.debug(f"再漫画自动签到略过：{exc}")
 
     # ------------------------------------------------------------------
     # Komiic 认证管理
@@ -417,6 +480,10 @@ class AuthManager:
             if access_tok and not is_jwt_expired(access_tok, leeway_sec=3600):
                 return {"Cookie": format_cookie_header(cached_cookies)}
 
+        seen_updated_at = (
+            float(cached.get("updated_at") or 0.0) if cached.get("cred_fp") == fp else 0.0
+        )
+
         async with self._komiic_lock:
             state = await self._load_state()
             cached = state.get("komiic") if isinstance(state.get("komiic"), dict) else {}
@@ -426,14 +493,19 @@ class AuthManager:
                 else {}
             )
             access_tok = cached_cookies.get("komiic-access-token", "")
+            prev_updated = float(cached.get("updated_at") or 0.0)
 
             if not force_refresh and access_tok and not is_jwt_expired(access_tok, leeway_sec=3600):
                 return {"Cookie": format_cookie_header(cached_cookies)}
 
-            if force_refresh and cached.get("cred_fp") == fp:
-                updated_at = float(cached.get("updated_at") or 0.0)
-                if (time.time() - updated_at) < 5.0 and cached_cookies:
-                    return {"Cookie": format_cookie_header(cached_cookies)}
+            if (
+                force_refresh
+                and cached.get("cred_fp") == fp
+                and prev_updated > seen_updated_at
+                and access_tok
+                and not is_jwt_expired(access_tok, leeway_sec=60)
+            ):
+                return {"Cookie": format_cookie_header(cached_cookies)}
 
             # 1. 若已有历史 Cookie（如 refresh cookie），优先尝试轻量级 /auth/refresh 续期
             if cached_cookies:
@@ -444,7 +516,7 @@ class AuthManager:
                         {
                             "cred_fp": fp,
                             "cookies": refreshed,
-                            "updated_at": time.time(),
+                            "updated_at": max(time.time(), prev_updated + 1e-6),
                         },
                     )
                     logger.info("Komiic Token 自动续期 (/auth/refresh) 成功。")
@@ -457,7 +529,7 @@ class AuthManager:
                 {
                     "cred_fp": fp,
                     "cookies": fresh_cookies,
-                    "updated_at": time.time(),
+                    "updated_at": max(time.time(), prev_updated + 1e-6),
                 },
             )
             logger.info("Komiic 账号登录成功，已更新并持久化本地 Cookie。")
@@ -476,43 +548,64 @@ class AuthManager:
                     "Cookie": format_cookie_header(existing_cookies),
                 },
             )
-            if 200 <= resp.status < 300 and resp.cookies:
-                merged = dict(existing_cookies)
-                merged.update(resp.cookies)
-                if merged.get("komiic-access-token"):
+            if 200 <= resp.status < 300:
+                new_tok = str(resp.cookies.get("komiic-access-token") or "").strip()
+                if not new_tok:
+                    try:
+                        body_json = resp.json()
+                        if isinstance(body_json, dict):
+                            new_tok = str(body_json.get("token") or "").strip()
+                    except Exception:
+                        pass
+                if new_tok and not is_jwt_expired(new_tok, leeway_sec=60):
+                    merged = {k: v for k, v in existing_cookies.items() if k and v}
+                    for ck, cv in resp.cookies.items():
+                        if not ck:
+                            continue
+                        if cv:
+                            merged[ck] = cv
+                        else:
+                            merged.pop(ck, None)
+                    merged["komiic-access-token"] = new_tok
                     return merged
         except Exception as exc:
             logger.debug(f"Komiic /auth/refresh 续期未成功，将回退重新登录：{exc}")
         return None
 
     async def _login_komiic(self, base_url: str, email: str, password: str) -> dict[str, str]:
-        resp = await self._http.post(
-            f"{base_url}/api/login",
-            headers={
-                "Content-Type": "application/json",
-                "Origin": base_url,
-                "Referer": f"{base_url}/login",
-            },
-            json_body={"email": email.strip(), "password": password},
-        )
+        try:
+            resp = await self._http.post(
+                f"{base_url}/api/login",
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": base_url,
+                    "Referer": f"{base_url}/login",
+                },
+                json_body={"email": email.strip(), "password": password},
+            )
+        except Exception as exc:
+            safe_exc = _sanitize_auth_error(str(exc), [email.strip(), password])
+            raise SourceAuthError(f"Komiic 账号登录请求异常：{safe_exc}") from exc
+
         if 200 <= resp.status < 300:
-            cookies = dict(resp.cookies)
+            cookies = {k: v for k, v in resp.cookies.items() if k and v}
             # 兼容若响应体同时返回 token 字段
             if not cookies.get("komiic-access-token"):
                 try:
                     body_json = resp.json()
-                    tok = str(body_json.get("token") or "").strip()
-                    if tok:
-                        cookies["komiic-access-token"] = tok
+                    if isinstance(body_json, dict):
+                        tok = str(body_json.get("token") or "").strip()
+                        if tok:
+                            cookies["komiic-access-token"] = tok
                 except Exception:
                     pass
-            if cookies:
+            if cookies.get("komiic-access-token"):
                 return cookies
         err_detail = f"HTTP {resp.status}"
         try:
             err_json = resp.json()
             if isinstance(err_json, dict) and err_json.get("error"):
-                err_detail = str(err_json["error"])
+                err_detail = _sanitize_auth_error(str(err_json["error"]), [email.strip(), password])
         except Exception:
             pass
         raise SourceAuthError(f"Komiic 账号登录失败：{err_detail}")

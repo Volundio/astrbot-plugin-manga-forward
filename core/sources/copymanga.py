@@ -54,9 +54,35 @@ FALLBACK_WEB_DOMAINS: tuple[str, ...] = (
 )
 
 _RESOLUTION_RE = re.compile(r"\.c\d+x\.(jpg|webp|png)", re.IGNORECASE)
-_DNT_RE = re.compile(r'id=["\']dnt["\'][^>]*value=["\']([^"\']*)["\']', re.IGNORECASE)
-_CCZ_VAR_RE = re.compile(r"var\s+\w+\s*=\s*['\"]([^'\"]{16})['\"]")
+_DNT_TAG_RE = re.compile(r"<[a-zA-Z][^>]*\bid=[\"']dnt[\"'][^>]*>", re.IGNORECASE)
+_VAL_ATTR_RE = re.compile(r"\bvalue=[\"']([^\"']*)[\"']", re.IGNORECASE)
+_JS_KEY16_RE = re.compile(r"(?:var|let|const)\s+\w+\s*=\s*['\"]([\x20-\x7e]{16})['\"]")
 _CONTENT_KEY_RE = re.compile(r'contentKey\s*=\s*["\']([^"\']{32,})["\']')
+
+
+def _extract_dnt_value(html: str) -> str | None:
+    m_tag = _DNT_TAG_RE.search(html)
+    if not m_tag:
+        return None
+    m_val = _VAL_ATTR_RE.search(m_tag.group(0))
+    return m_val.group(1) if m_val else None
+
+
+def _decrypt_copymanga_with_html_keys(encrypted_str: str, html: str) -> Any:
+    candidates: list[str] = []
+    for k in _JS_KEY16_RE.findall(html):
+        if k not in candidates:
+            candidates.append(k)
+    if not candidates:
+        raise ValueError("未在拷贝漫画页面中找到 16 字节 AES 密钥")
+    last_exc: Exception | None = None
+    for cand_key in candidates:
+        try:
+            return decrypt_copymanga_hex(encrypted_str, cand_key)
+        except Exception as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
 
 
 def decrypt_copymanga_hex(encrypted_str: str, key_16: str) -> Any:
@@ -88,9 +114,11 @@ def reorder_copymanga_pages(
     def _upgrade_url(u: str) -> str:
         return _RESOLUTION_RE.sub(rf".c{res}x.\1", u)
 
-    if isinstance(words, list) and len(words) == len(contents):
+    if isinstance(words, list) and len(words) >= len(contents):
         indexed_pairs: list[tuple[int, int, str]] = []
-        for orig_idx, (word_pos, item) in enumerate(zip(words, contents, strict=False)):
+        for orig_idx, (word_pos, item) in enumerate(
+            zip(words[: len(contents)], contents, strict=False)
+        ):
             url = str(item.get("url") or "").strip() if isinstance(item, dict) else ""
             if url:
                 try:
@@ -343,6 +371,13 @@ class CopymangaSource(BaseMangaSource):
                         if not uuid or not cname:
                             continue
                         meta = analyze_chapter_meta(cname, group_title)
+                        raw_ord = item.get("ordered")
+                        if raw_ord is None:
+                            raw_ord = item.get("index")
+                        try:
+                            ord_idx = int(raw_ord) if raw_ord is not None else seq
+                        except (TypeError, ValueError):
+                            ord_idx = seq
                         chapters.append(
                             ChapterInfo(
                                 chapter_id=uuid,
@@ -353,14 +388,14 @@ class CopymangaSource(BaseMangaSource):
                                 is_trial=meta.is_trial,
                                 kind=meta.kind,
                                 group_name=group_title,
-                                order_index=int(item.get("ordered") or item.get("index") or seq),
+                                order_index=ord_idx,
                                 page_count=int(item.get("size") or 0),
                                 url=f"https://{self.cfg.web_domain}/comic/{pw}/chapter/{uuid}",
                             )
                         )
                         seq += 1
                     total = int(res_ch.get("total") or 0)
-                    offset += limit
+                    offset += len(ch_list)
                     if offset >= total or offset >= 3000:
                         break
             if chapters:
@@ -393,9 +428,8 @@ class CopymangaSource(BaseMangaSource):
                 if html_resp.status != 200:
                     continue
                 html = html_resp.text()
-                m_dnt = _DNT_RE.search(html)
-                m_ccz = _CCZ_VAR_RE.search(html)
-                if not m_dnt or not m_ccz:
+                dnt_val = _extract_dnt_value(html)
+                if dnt_val is None or not _JS_KEY16_RE.search(html):
                     continue
 
                 cookies = dict(html_resp.cookies)
@@ -405,7 +439,7 @@ class CopymangaSource(BaseMangaSource):
                     headers={
                         "User-Agent": COPYMANGA_BROWSER_UA,
                         "Referer": page_url,
-                        "dnts": m_dnt.group(1),
+                        "dnts": dnt_val,
                         "X-Requested-With": "XMLHttpRequest",
                         "Cookie": format_cookie_header(cookies),
                     },
@@ -417,7 +451,7 @@ class CopymangaSource(BaseMangaSource):
                 enc_results = str(detail_json.get("results") or "")
                 if len(enc_results) <= 16:
                     continue
-                decrypted = decrypt_copymanga_hex(enc_results, m_ccz.group(1))
+                decrypted = _decrypt_copymanga_with_html_keys(enc_results, html)
                 raw_groups = decrypted.get("groups") or {}
                 chapters: list[ChapterInfo] = []
                 seq = 0
@@ -507,12 +541,22 @@ class CopymangaSource(BaseMangaSource):
                     continue
                 html = resp.text()
                 m_ck = _CONTENT_KEY_RE.search(html)
-                m_key = _CCZ_VAR_RE.search(html)
-                if not m_ck or not m_key:
+                if not m_ck or not _JS_KEY16_RE.search(html):
                     continue
-                decrypted_list = decrypt_copymanga_hex(m_ck.group(1), m_key.group(1))
-                if isinstance(decrypted_list, list) and decrypted_list:
-                    ordered_urls = reorder_copymanga_pages(decrypted_list, None, resolution=res)
+                decrypted_payload = _decrypt_copymanga_with_html_keys(m_ck.group(1), html)
+                web_contents: list[dict[str, Any]] = []
+                web_words: list[int] | None = None
+                if isinstance(decrypted_payload, list):
+                    web_contents = decrypted_payload
+                elif isinstance(decrypted_payload, dict):
+                    raw_c = decrypted_payload.get("contents") or decrypted_payload.get("list")
+                    if isinstance(raw_c, list):
+                        web_contents = raw_c
+                    raw_w = decrypted_payload.get("words")
+                    if isinstance(raw_w, list):
+                        web_words = raw_w
+                if web_contents:
+                    ordered_urls = reorder_copymanga_pages(web_contents, web_words, resolution=res)
                     if ordered_urls:
                         img_headers = {
                             "User-Agent": COPYMANGA_BROWSER_UA,

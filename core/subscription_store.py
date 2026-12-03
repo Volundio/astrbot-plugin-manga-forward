@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import math
 import os
+import shutil
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from astrbot.api import logger
 
 from .models import SourceId
 
@@ -17,21 +24,51 @@ MAX_PUSH_HISTORY_RECORDS = 250
 
 
 def _opt_float(val: Any) -> float | None:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return None
     try:
-        return float(val)
+        parsed = float(val)
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _opt_int(val: Any) -> int | None:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return None
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else None
     try:
         return int(val)
     except (TypeError, ValueError):
-        return None
+        try:
+            as_float = float(val)
+        except (TypeError, ValueError):
+            return None
+        return int(as_float) if math.isfinite(as_float) else None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    parsed = _opt_int(val)
+    return parsed if parsed is not None else default
+
+
+def _safe_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "y", "on"):
+            return True
+        if low in ("false", "0", "no", "n", "off"):
+            return False
+        if low == "":
+            return default
+    return default
 
 
 @dataclass(slots=True)
@@ -123,6 +160,12 @@ class SubscriptionEntry:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SubscriptionEntry:
         pmode = str(raw.get("push_mode_override") or "inherit").strip().lower()
+        if pmode == "default":
+            pmode = "inherit"
+        elif pmode == "full":
+            pmode = "full_chapter"
+        elif pmode == "text":
+            pmode = "text_only"
         if pmode not in ("inherit", "full_chapter", "text_only"):
             pmode = "inherit"
         seen_raw = raw.get("seen_chapter_ids")
@@ -138,32 +181,32 @@ class SubscriptionEntry:
             else []
         )
         return cls(
-            sub_id=int(raw.get("sub_id") or 0),
+            sub_id=_safe_int(raw.get("sub_id"), 0),
             umo=str(raw.get("umo") or "").strip(),
             session_label=str(raw.get("session_label") or raw.get("umo") or "").strip(),
             bot_self_id=str(raw.get("bot_self_id") or "").strip(),
             manga_query=str(raw.get("manga_query") or "").strip(),
             manga_title=str(raw.get("manga_title") or "").strip(),
             source=str(raw.get("source") or "zaimanhua").strip(),
-            pinned_source=bool(raw.get("pinned_source", False)),
+            pinned_source=_safe_bool(raw.get("pinned_source"), False),
             manga_id=str(raw.get("manga_id") or "").strip(),
             manga_url=str(raw.get("manga_url") or "").strip(),
             cover_url=str(raw.get("cover_url") or "").strip(),
             authors=authors_list,
-            enabled=bool(raw.get("enabled", True)),
+            enabled=_safe_bool(raw.get("enabled"), True),
             push_mode_override=pmode,
             last_chapter_id=str(raw.get("last_chapter_id") or "").strip(),
             last_chapter_title=str(raw.get("last_chapter_title") or "").strip(),
             last_chapter_number=_opt_float(raw.get("last_chapter_number")),
             last_part_number=_opt_int(raw.get("last_part_number")),
-            last_sub_order=int(raw.get("last_sub_order") or 0),
+            last_sub_order=_safe_int(raw.get("last_sub_order"), 0),
             seen_chapter_ids=seen_list,
-            created_at=int(raw.get("created_at") or 0),
+            created_at=_safe_int(raw.get("created_at"), 0),
             created_by=str(raw.get("created_by") or "").strip(),
-            last_checked_at=int(raw.get("last_checked_at") or 0),
-            last_pushed_at=int(raw.get("last_pushed_at") or 0),
+            last_checked_at=_safe_int(raw.get("last_checked_at"), 0),
+            last_pushed_at=_safe_int(raw.get("last_pushed_at"), 0),
             last_error=str(raw.get("last_error") or "").strip(),
-            consecutive_failures=int(raw.get("consecutive_failures") or 0),
+            consecutive_failures=_safe_int(raw.get("consecutive_failures"), 0),
         )
 
 
@@ -217,8 +260,8 @@ class PushHistoryRecord:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> PushHistoryRecord:
         return cls(
-            history_id=int(raw.get("history_id") or 0),
-            sub_id=int(raw.get("sub_id") or 0),
+            history_id=_safe_int(raw.get("history_id"), 0),
+            sub_id=_safe_int(raw.get("sub_id"), 0),
             umo=str(raw.get("umo") or "").strip(),
             session_label=str(raw.get("session_label") or raw.get("umo") or "").strip(),
             bot_self_id=str(raw.get("bot_self_id") or "").strip(),
@@ -232,7 +275,7 @@ class PushHistoryRecord:
             trigger=str(raw.get("trigger") or "auto").strip(),
             status=str(raw.get("status") or "success").strip(),
             error=str(raw.get("error") or "").strip(),
-            timestamp=int(raw.get("timestamp") or 0),
+            timestamp=_safe_int(raw.get("timestamp"), 0),
         )
 
 
@@ -242,55 +285,82 @@ class SubscriptionStore:
     def __init__(self, state_path: Path) -> None:
         self._path = state_path
         self._lock = asyncio.Lock()
+        self._io_lock = threading.Lock()
         self._loaded = False
         self._next_sub_id = 1
         self._next_history_id = 1
         self._subs: dict[int, SubscriptionEntry] = {}
         self._history: list[PushHistoryRecord] = []
 
+    def _backup_corrupt_file_sync(self) -> None:
+        bak_path = self._path.with_name(f"{self._path.name}.corrupt.{int(time.time())}.bak")
+        with contextlib.suppress(OSError):
+            shutil.copy2(self._path, bak_path)
+
     def _load_sync(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if not isinstance(data, dict):
-            return
+        with self._io_lock:
+            if not self._path.exists():
+                return
+            try:
+                raw_text = self._path.read_text(encoding="utf-8")
+            except OSError as exc:
+                logger.warning(f"读取漫画订阅存储文件失败 ({self._path.name})：{exc}")
+                return
+            if not raw_text.strip():
+                return
+            try:
+                data = json.loads(raw_text)
+            except Exception as exc:
+                self._backup_corrupt_file_sync()
+                logger.warning(
+                    f"漫画订阅存储文件 JSON 损坏，已备份原文件并重置为空状态 ({self._path.name})：{exc}"
+                )
+                return
+            if not isinstance(data, dict):
+                self._backup_corrupt_file_sync()
+                logger.warning(f"漫画订阅存储文件顶层结构非对象，已备份并忽略 ({self._path.name})")
+                return
 
-        subs_raw = data.get("subscriptions")
-        loaded_subs: dict[int, SubscriptionEntry] = {}
-        max_sid = 0
-        if isinstance(subs_raw, list):
-            for item in subs_raw:
-                if not isinstance(item, dict):
-                    continue
-                entry = SubscriptionEntry.from_dict(item)
-                if entry.sub_id > 0 and entry.umo and entry.manga_id:
-                    loaded_subs[entry.sub_id] = entry
-                    if entry.sub_id > max_sid:
-                        max_sid = entry.sub_id
+            subs_raw = data.get("subscriptions")
+            loaded_subs: dict[int, SubscriptionEntry] = {}
+            max_sid = 0
+            if isinstance(subs_raw, list):
+                for item in subs_raw:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        entry = SubscriptionEntry.from_dict(item)
+                    except Exception as exc:
+                        logger.warning(f"跳过损坏的漫画订阅记录：{exc}")
+                        continue
+                    if entry.sub_id > 0 and entry.umo and entry.manga_id:
+                        loaded_subs[entry.sub_id] = entry
+                        if entry.sub_id > max_sid:
+                            max_sid = entry.sub_id
 
-        hist_raw = data.get("push_history")
-        loaded_hist: list[PushHistoryRecord] = []
-        max_hid = 0
-        if isinstance(hist_raw, list):
-            for item in hist_raw:
-                if not isinstance(item, dict):
-                    continue
-                rec = PushHistoryRecord.from_dict(item)
-                if rec.history_id > 0 and rec.umo:
-                    loaded_hist.append(rec)
-                    if rec.history_id > max_hid:
-                        max_hid = rec.history_id
+            hist_raw = data.get("push_history")
+            loaded_hist: list[PushHistoryRecord] = []
+            max_hid = 0
+            if isinstance(hist_raw, list):
+                for item in hist_raw:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        rec = PushHistoryRecord.from_dict(item)
+                    except Exception as exc:
+                        logger.warning(f"跳过损坏的漫画推送历史记录：{exc}")
+                        continue
+                    if rec.history_id > 0 and rec.umo:
+                        loaded_hist.append(rec)
+                        if rec.history_id > max_hid:
+                            max_hid = rec.history_id
 
-        self._subs = loaded_subs
-        self._history = loaded_hist[-MAX_PUSH_HISTORY_RECORDS:]
-        self._next_sub_id = max(int(data.get("next_sub_id") or 1), max_sid + 1)
-        self._next_history_id = max(int(data.get("next_history_id") or 1), max_hid + 1)
+            self._subs = loaded_subs
+            self._history = loaded_hist[-MAX_PUSH_HISTORY_RECORDS:]
+            self._next_sub_id = max(_safe_int(data.get("next_sub_id"), 1), max_sid + 1)
+            self._next_history_id = max(_safe_int(data.get("next_history_id"), 1), max_hid + 1)
 
-    def _save_sync(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+    def _serialize_payload(self) -> str:
         payload = {
             "version": 1,
             "next_sub_id": self._next_sub_id,
@@ -298,12 +368,28 @@ class SubscriptionStore:
             "subscriptions": [self._subs[sid].to_dict() for sid in sorted(self._subs.keys())],
             "push_history": [rec.to_dict() for rec in self._history[-MAX_PUSH_HISTORY_RECORDS:]],
         }
-        tmp_path = self._path.with_suffix(f".tmp.{os.getpid()}")
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, self._path)
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _write_atomic_sync(self, serialized: str) -> None:
+        with self._io_lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._path.with_name(
+                f"{self._path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            )
+            try:
+                tmp_path.write_text(serialized, encoding="utf-8")
+                os.replace(tmp_path, self._path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                raise
+
+    def _save_sync(self) -> None:
+        self._write_atomic_sync(self._serialize_payload())
+
+    async def _persist_locked(self) -> None:
+        serialized = self._serialize_payload()
+        await asyncio.shield(asyncio.to_thread(self._write_atomic_sync, serialized))
 
     async def _ensure_loaded(self) -> None:
         if not self._loaded:
@@ -357,6 +443,8 @@ class SubscriptionStore:
                         existing.bot_self_id = entry.bot_self_id
                     if entry.push_mode_override != "inherit":
                         existing.push_mode_override = entry.push_mode_override
+                    for cid in entry.seen_chapter_ids:
+                        existing.record_seen_chapter(cid)
                     if entry.last_chapter_id:
                         existing.last_chapter_id = entry.last_chapter_id
                         existing.last_chapter_title = entry.last_chapter_title
@@ -367,7 +455,7 @@ class SubscriptionStore:
                     existing.last_checked_at = now
                     existing.last_error = ""
                     existing.consecutive_failures = 0
-                    await asyncio.to_thread(self._save_sync)
+                    await self._persist_locked()
                     return SubscriptionEntry.from_dict(existing.to_dict()), False
 
             new_copy = SubscriptionEntry.from_dict(entry.to_dict())
@@ -380,7 +468,7 @@ class SubscriptionStore:
             if new_copy.last_chapter_id:
                 new_copy.record_seen_chapter(new_copy.last_chapter_id)
             self._subs[new_copy.sub_id] = new_copy
-            await asyncio.to_thread(self._save_sync)
+            await self._persist_locked()
             return SubscriptionEntry.from_dict(new_copy.to_dict()), True
 
     async def mutate_subscription(
@@ -394,7 +482,7 @@ class SubscriptionStore:
             if target is None:
                 return None
             mutator(target)
-            await asyncio.to_thread(self._save_sync)
+            await self._persist_locked()
             return SubscriptionEntry.from_dict(target.to_dict())
 
     async def delete_subscriptions(
@@ -415,7 +503,7 @@ class SubscriptionStore:
                 removed.append(SubscriptionEntry.from_dict(existing.to_dict()))
                 del self._subs[sid]
             if removed:
-                await asyncio.to_thread(self._save_sync)
+                await self._persist_locked()
             return removed
 
     async def batch_set_enabled(
@@ -441,7 +529,7 @@ class SubscriptionStore:
                     existing.consecutive_failures = 0
                 changed += 1
             if changed:
-                await asyncio.to_thread(self._save_sync)
+                await self._persist_locked()
             return changed
 
     async def add_history(
@@ -458,7 +546,7 @@ class SubscriptionStore:
             self._history.append(rec)
             if len(self._history) > MAX_PUSH_HISTORY_RECORDS:
                 self._history = self._history[-MAX_PUSH_HISTORY_RECORDS:]
-            await asyncio.to_thread(self._save_sync)
+            await self._persist_locked()
             return PushHistoryRecord.from_dict(rec.to_dict())
 
     async def update_history(
@@ -476,7 +564,7 @@ class SubscriptionStore:
                     rec.status = status
                     rec.error = error
                     rec.timestamp = timestamp if timestamp is not None else int(time.time())
-                    await asyncio.to_thread(self._save_sync)
+                    await self._persist_locked()
                     return PushHistoryRecord.from_dict(rec.to_dict())
             return None
 
@@ -525,9 +613,13 @@ class SubscriptionStore:
             st = (status or "all").strip().lower()
             if st == "failed":
                 self._history = [r for r in self._history if r.status != "failed"]
-            else:
+            elif st == "success":
+                self._history = [r for r in self._history if r.status != "success"]
+            elif st == "all":
                 self._history = []
+            else:
+                raise ValueError(f"不支持的推送历史清理状态：{status}")
             removed = before - len(self._history)
             if removed > 0:
-                await asyncio.to_thread(self._save_sync)
+                await self._persist_locked()
             return removed
