@@ -20,6 +20,11 @@ DEFAULT_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 )
 
+# 二进制流落盘必须显式以二进制模式打开文件描述符：Windows CRT 下 os.open() 默认
+# 是文本模式（_O_TEXT），os.write() 会把字节流中的 0x0A 改写为 0x0D 0x0A，导致
+# JPEG/WebP 等图片字节级损坏；POSIX 平台无 O_BINARY，补 0 保持行为不变。
+O_BINARY = getattr(os, "O_BINARY", 0)
+
 
 @dataclass(slots=True)
 class HttpResponseData:
@@ -291,7 +296,7 @@ class AsyncHttpClient:
                                             f"远端声明文件体积超限 ({cr_total} > {max_bytes} bytes)"
                                         )
                                     expected_total = cr_total
-                            open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                            open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_BINARY
                         elif resp.status == 200:
                             expected_total = None
                             cl_str = resp_headers.get("content-length") or ""
@@ -304,7 +309,7 @@ class AsyncHttpClient:
                                 expected_total = cl_val
                             total_written = 0
                             head_buf.clear()
-                            open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                            open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY
                         else:
                             err_buf = bytearray()
                             async for chunk in resp.content.iter_chunked(4096):
